@@ -748,6 +748,39 @@ int main() {
     }
   }
 
+  // Only the last 16 channels contribute to Q.K. The two equal groups of
+  // keys get opposite scores, values +1/-1 and a constant gate of 1/2.
+  {
+    constexpr int n = 64, D = 48;
+    std::vector<half> qkvg(n * 4 * D, 0);
+    for (int i = 0; i < n; ++i) {
+      half* p = qkvg.data() + i * 4 * D;
+      const float sign = i < n / 2 ? 1.f : -1.f;
+      for (int d = 0; d < 32; ++d) p[D + d] = sign * 0.25f;
+      for (int d = 32; d < D; ++d) { p[d] = 1; p[D + d] = sign * 0.5f; }
+      for (int d = 0; d < D; ++d) p[2 * D + d] = sign;
+    }
+    auto dq = uploadNew(qkvg.data(), qkvg.size());
+    auto dout = allocT<half>(n * D);
+    Attention A{}; A.qkvg = dq; A.out = dout; A.n = n; A.heads = 1; A.D = D; A.rows = 1; A.scale = 1.f / sqrtf((float)D);
+    attention(A);
+    auto h = download(dout, n * D);
+    std::vector<double> ref(n * D, 0.5 * tanh(8.0 * A.scale));
+    report("D 48 last 16 channels, no bias", relRms(ref, std::vector<float>(h.begin(), h.end())), 5e-3);
+
+    // Query bias makes the first 32 channels contribute +4 and the last
+    // 16 contribute -6 for the positive keys. Check both partial products.
+    std::vector<float> qb(D, 0.5f);
+    for (int d = 32; d < D; ++d) qb[d] = -1.75f;
+    auto db = uploadNew(qb.data(), qb.size());
+    A.qBias = db;
+    attention(A);
+    h = download(dout, n * D);
+    std::fill(ref.begin(), ref.end(), 0.5 * tanh(-2.0 * A.scale));
+    report("D 48 both parts of Q.K with query bias", relRms(ref, std::vector<float>(h.begin(), h.end())), 5e-3);
+    release(db); release(dq); release(dout);
+  }
+
   printf("LayerNorm\n");
   for (int C : {256, 1152, 389, 128, 1536}) {
     size_t R = 77;
