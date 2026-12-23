@@ -7,7 +7,7 @@ static void checkSize(const std::string& w, int in, int out) {
 }
 void lin(const float* X, const std::string& w, float* Y, size_t rows, int in, int out, float beta, const float* bias, float alpha) {
   checkSize(w, in, out);
-  Gemm g{}; g.X = X; g.tx = F32; g.W = Wh(w); g.tw = F16; g.half = true; g.Y = Y; g.rows = rows; g.in = in; g.out = out;
+  Gemm g{}; g.X = X; g.tx = F32; g.W = Wh(w); g.tw = F16; g.half = !TRUNK_PAIR_F32; g.Y = Y; g.rows = rows; g.in = in; g.out = out;
   g.beta = beta; g.alpha = alpha; g.bias = bias; g.label = w.c_str();
   gemm(g);
 }

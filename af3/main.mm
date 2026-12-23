@@ -80,14 +80,14 @@ struct FrameWriter {
 };
 
 struct Options {
-  std::string out = "fold.pdb", seedsArg, frames;
+  std::string out = "fold.pdb", seedsArg, frames, affinityChain;
   double recycleTolerance = 0;
   int steps = 200, recycles = 3, samples = 1, msaCap = 1024;
   uint64_t seed = 42; bool seedGiven = false, msaGiven = false;
   bool saveDistogram = false;   // --save-distogram: <stem>_distogram.npy, as AlphaFold 3's --save_distogram writes it
   // --save-embeddings: <stem>_single_embeddings.npy and _pair_embeddings.npy, the trunk's final single (tokens x Cs) and
   // pair (tokens x tokens x C), as AlphaFold 3's --save_embeddings writes them; --embeddings-only: those and no fold
-  bool saveEmbeddings = false, embeddingsOnly = false;
+  bool saveEmbeddings = false, embeddingsOnly = false, affinityPass = false;
 };
 
 // OpenDDE's head on the RESIDUES, as native OpenDDE v1 runs it (pair_output_space "residue": select_pair_output_branch
@@ -147,7 +147,13 @@ ConfidenceOut structuralConfidence(Structural& st, const float* coords, std::vec
 static const double AF3_MSA_FACTOR = 3.2, AF3_PAIR_FACTOR = 5.1;
 static const double AF3_MSA_BLOCK_BYTES = 11.0 * ((size_t)64 << 20) * 2;      // (a deep read's block scratch: foldInput)
 static const double OPENDDE_STRUCTURAL_FACTOR = 6;    // (OpenDDE: per byte of the structural f32 pair - foldInput)
-int foldInput(const std::string& dir, Options o) {
+int foldInput(const std::string& dir, Options o, std::vector<float>* firstOutX = nullptr,
+              AffinityResult* affinityOut = nullptr, bool* affinityDone = nullptr) {
+  struct PairF32Guard {
+    bool prev;
+    ~PairF32Guard() { TRUNK_PAIR_F32 = prev; setFloatTriangleProduct(prev); }
+  } pairGuard{TRUNK_PAIR_F32};
+  if (o.affinityPass) { TRUNK_PAIR_F32 = true; setFloatTriangleProduct(true); }
   double t0 = now();
   M.loadInput(dir);
   setOutputInput(dir);
@@ -237,6 +243,7 @@ int foldInput(const std::string& dir, Options o) {
   std::string stem = o.out.size() > 4 && o.out.substr(o.out.size() - 4) == ext ? o.out.substr(0, o.out.size() - 4) : o.out;
   double trunkMs = 0, diffMs = 0, confMs = 0, bestScore = -1e30;
   ConfidenceOut best; std::vector<float> bestX, bestContact; Scores bestS{false, 0}; uint64_t bestSeed = 0; int bestSample = 0;
+  std::vector<float> affinityX; double affinityIptm = 0;
   std::vector<std::string> ranking;
   int runsAll = 0;
   for (int gi = 0; gi < G; ++gi) {
@@ -360,7 +367,7 @@ int foldInput(const std::string& dir, Options o) {
       if (profiling()) profileStart();
       const bool lastSample = c0 + k + 1 == runs.size();
       ConfidenceOut ck = structural ? structuralConfidence(st, dBeta, xk, t.n, dense, resAsym, lastSample)
-                                    : confidenceHead(t, dBeta, lastSample);
+                                    : confidenceHead(t, dBeta, lastSample && !o.affinityPass);
       if (profiling()) profileReport("confidence", 30);
       confMs += ms(s1);
       Scores ss = structureScores(xk);
@@ -380,6 +387,10 @@ int foldInput(const std::string& dir, Options o) {
       }
       if (!std::isfinite(score) || !std::isfinite(ck.meanPlddt) || ck.ptm < -1)
         die("sample %d: the fold is not finite (pLDDT %f, pTM %f) - a NaN upstream", sk, ck.meanPlddt, ck.ptm);
+      // (Boltz's affinity head reads the pass's sample of highest ipTM: boltz2.py argsort(iptm, descending)[0])
+      if (o.affinityPass && std::isfinite(ck.iptm) && (affinityX.empty() || ck.iptm > affinityIptm)) {
+        affinityIptm = ck.iptm; affinityX = xk;
+      }
       if (score > bestScore) {
         bestScore = score; best = std::move(ck); bestX = std::move(xk); bestS = ss; bestSeed = sd; bestSample = sk;
         bestContact = contact;           // (its own trunk's: one a seed)
@@ -393,8 +404,35 @@ int foldInput(const std::string& dir, Options o) {
   }
   freeDiffusion();
   if (structural) freeStructural(st);
+  if (gi + 1 == G && o.affinityPass) {
+    if (affinityX.empty()) die("Boltz-2's affinity pass: no sample has an ipTM to choose by");
+    const int* pbI = M.hostI("batch.tokenAtomsToPseudoBeta.indices");
+    const float* pbM = M.hostF("batch.tokenAtomsToPseudoBeta.mask");
+    const int* binderOf = M.hostI("batch.affinityBinder");
+    auto flagAt = [&](const char* k, int i) { return M.has(k) && M.hostI(k)[i] != 0; };
+    std::vector<float> hostBuf((size_t)n * 5);
+    for (int i = 0; i < n; ++i) {
+      if (!(pbM[i] > 0)) die("token %d has no representative atom for the affinity head", i);
+      for (int d = 0; d < 3; ++d) hostBuf[(size_t)i * 3 + d] = affinityX[(size_t)pbI[i] * 3 + d];
+      hostBuf[(size_t)n * 3 + i] = binderOf[i] ? 1.f : 0.f;
+      hostBuf[(size_t)n * 4 + i] = (flagAt("batch.isDna", i) || flagAt("batch.isRna", i) || flagAt("batch.isLigand", i)) ? 0.f : 1.f;
+    }
+    float* dev = uploadNew(hostBuf.data(), hostBuf.size());
+    float* sAff = allocT<float>((size_t)n * t.F);
+    copy(sAff, t.targetFeat, (size_t)n * t.F * 4);
+    const std::string TS = "targetFeat.encoder.targetFeatSum.";
+    run1d("af3_affinity_inputs", (size_t)n * t.F,
+          AffinityInputsArgs{sAff, M.f("batch.profile"), M.f("batch.deletionMean"), M.f("batch.affinityProfile"),
+                             M.has("batch.isDna") ? M.i("batch.isDna") : nullptr, W(TS + "msaProfile"),
+                             hasW(TS + "dnMsaProfile") ? W(TS + "dnMsaProfile") : nullptr, (uint)n, (uint)t.F});
+    if (affinityOut) *affinityOut = affinityHead(t.pair, sAff, dev, dev + (size_t)n * 3, dev + (size_t)n * 4, n);
+    mt::sync();
+    release(dev); release(sAff);
+    if (affinityDone) *affinityDone = true;
+  }
   freeTrunk(t);
   }
+  if (firstOutX) *firstOutX = bestX;
   if (many && o.out != "/dev/null") {
     FILE* rf = openOut(stem + "_ranking_scores.csv");
     fprintf(rf, "seed,sample,ranking_score\n");
@@ -420,6 +458,56 @@ int foldInput(const std::string& dir, Options o) {
   }
   releaseScratch();
   M.unloadInput();
+  return 0;
+}
+
+// Boltz-2's affinity (--affinity=<chain>): the fold, then genuine Boltz-2's second inference (main.py's affinity block) -
+// the best sample cropped around the ligand and featurised again (method "other", no templates), folded in float32 pair
+// precision at 5 recycles, 200 steps and 3 samples - then the affinity head on that pass's best-ipTM sample, <stem>_affinity.json.
+int foldWithAffinity(const std::string& dir, Options o) {
+  if (flag("affinity.absent")) {
+    fprintf(stderr, "this boltz2 blob carries no affinity head: convert one with colabfold-jax's\n"
+                    "  converters.convert --model boltz2 --affinity-checkpoint boltz2_aff.ckpt\n");
+    return 1;
+  }
+  try { lf::standalone::affinityFeaturise(dir, "", o.affinityChain); }
+  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+  std::vector<float> firstX;
+  if (int code = foldInput(dir, o, &firstX)) return code;
+  if (firstX.empty()) { fprintf(stderr, "--affinity: the fold kept no structure\n"); return 1; }
+  const std::string coords = dir + "/affinity.coords";
+  {
+    FILE* f = fopen(coords.c_str(), "wb");
+    const bool ok = f && fwrite(firstX.data(), 4, firstX.size(), f) == firstX.size();
+    if (f) fclose(f);
+    if (!ok) { fprintf(stderr, "cannot write %s\n", coords.c_str()); return 1; }
+  }
+  firstX.clear();
+  std::string again;
+  try { again = lf::standalone::affinityFeaturise(dir, coords, o.affinityChain); }
+  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+  Options p = o;
+  p.out = "/dev/null";
+  p.recycles = 5; p.steps = 200; p.samples = 3; p.seedsArg.clear(); p.affinityPass = true;
+  p.frames.clear(); p.saveEmbeddings = p.saveDistogram = p.embeddingsOnly = false;
+  printf("affinity: Boltz-2's second pass, %d recycles, %d steps, %d samples\n", p.recycles, p.steps, p.samples);
+  AffinityResult r; bool done = false;
+  if (int code = foldInput(again, p, nullptr, &r, &done)) return code;
+  if (!done) { fprintf(stderr, "--affinity: the pass gave no affinity\n"); return 1; }
+  const std::string ext = o.out.size() > 4 && o.out.substr(o.out.size() - 4) == ".cif" ? ".cif" : ".pdb";
+  const std::string path = (o.out.size() > 4 && o.out.substr(o.out.size() - 4) == ext ? o.out.substr(0, o.out.size() - 4) : o.out)
+                           + "_affinity.json";
+  const bool nowhere = o.out == "/dev/null";
+  printf("affinity: log10(IC50 / uM) %.4f  binder probability %.4f  (ensemble 1: %.4f %.4f, 2: %.4f %.4f)%s%s\n",
+         r.value, r.prob, r.m1.value, r.m1.prob, r.m2.value, r.m2.prob, nowhere ? "" : " -> ", nowhere ? "" : path.c_str());
+  if (!nowhere) {
+    FILE* f = openOut(path);
+    fprintf(f, "{\n  \"affinity_pred_value\": %.9g,\n  \"affinity_probability_binary\": %.9g,\n"
+               "  \"affinity_pred_value1\": %.9g,\n  \"affinity_probability_binary1\": %.9g,\n"
+               "  \"affinity_pred_value2\": %.9g,\n  \"affinity_probability_binary2\": %.9g\n}\n",
+            r.value, r.prob, r.m1.value, r.m1.prob, r.m2.value, r.m2.prob);
+    fclose(f);
+  }
   return 0;
 }
 }  // namespace
@@ -497,6 +585,10 @@ int foldMain(int argc, char** argv) {
     else if (!strcmp(a, "--save-distogram")) o.saveDistogram = true;
     else if (!strcmp(a, "--save-embeddings")) o.saveEmbeddings = true;
     else if (!strcmp(a, "--embeddings-only")) o.saveEmbeddings = o.embeddingsOnly = true;
+    else if (!strncmp(a, "--affinity=", 11)) {
+      if (!a[11]) { fprintf(stderr, "--affinity=<chain>: name the binder chain\n"); return 1; }
+      o.affinityChain = a + 11;
+    }
     else { fprintf(stderr, "unknown flag %s\n", a); return 1; }
   }
   if (bundleDir.empty() || family.empty()) { fprintf(stderr, "--weights=<dir> --family=<model>\n"); return 1; }
@@ -507,6 +599,12 @@ int foldMain(int argc, char** argv) {
     fprintf(stderr, "--embeddings-only requires no frames, no server and no distogram\n"); return 1;
   }
   if (o.embeddingsOnly && o.out == "/dev/null") { fprintf(stderr, "--embeddings-only needs unique output paths on disk\n"); return 1; }
+  if (!o.affinityChain.empty()) {
+    const char* why = family != "boltz2" ? "only boltz2 predicts affinity"
+                    : !serveDir.empty() ? "a job's flag, not the server's: give it to each job (cf-af3 --server=<dir> --affinity=<chain>)"
+                    : o.embeddingsOnly ? "it folds" : nullptr;
+    if (why) { fprintf(stderr, "--affinity: %s\n", why); return 1; }
+  }
   if (af3Defaults) { if (!setR) o.recycles = 10; if (!setS) o.samples = 5; }
   if (modelDefaults && !applyRunDefaults(family, setR, setS, setSteps, o)) return 1;
   if (o.embeddingsOnly && o.samples != 1) {
@@ -544,7 +642,7 @@ int foldMain(int argc, char** argv) {
     // --seeds, --chai-second-order, --save-distogram, --save-embeddings, --motif
     const Options o0 = o; const SamplerOptions s0 = SAMPLER; const bool secondOrder0 = CHAI_SECOND_ORDER; const std::string draw0 = MSA_DRAW;
     serveJobs("af3", serveDir, [&](const std::string& input, const std::vector<std::string>& flags) {
-      Options j = o0; SAMPLER = s0; CHAI_SECOND_ORDER = secondOrder0; MSA_DRAW = draw0; bool badFlag = false; j.out = "fold.pdb"; j.frames.clear();
+      Options j = o0; SAMPLER = s0; CHAI_SECOND_ORDER = secondOrder0; MSA_DRAW = draw0; bool badFlag = false; j.out = "fold.pdb"; j.frames.clear(); j.affinityChain.clear();
       bool jR = false, jS = false, jSteps = false, jAf3 = false, jModel = false;
       for (auto& f : flags) {
         const char* a = f.c_str();
@@ -564,6 +662,10 @@ int foldMain(int argc, char** argv) {
         else if (!strcmp(a, "--chai-second-order")) CHAI_SECOND_ORDER = true;
         else if (!strcmp(a, "--save-distogram")) j.saveDistogram = true;
         else if (!strcmp(a, "--save-embeddings")) j.saveEmbeddings = true;
+        else if (!strncmp(a, "--affinity=", 11)) {
+          if (!a[11]) { fprintf(stderr, "--affinity=<chain>: name the binder chain\n"); return 1; }
+          j.affinityChain = a + 11;
+        }
         else if (!strncmp(a, "--msa-draw=", 11)) {     // (as the command's, but a bad one fails the job, not the server)
           MSA_DRAW = a + 11;
           if (MSA_DRAW != "slot" && MSA_DRAW != "pass" && MSA_DRAW != "once" && MSA_DRAW != "prefix") {
@@ -575,7 +677,7 @@ int foldMain(int argc, char** argv) {
         else {     // 🔴 refused by name: a flag this loop did not know folded as though it were not there
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, "
                           "--steps, --af3-defaults, --defaults, the sampler's, --sigma-max, --frames, --recycles, "
-                          "--recycle-tolerance, --seed, --seeds, --chai-second-order, --save-distogram, --save-embeddings, --msa-draw); the rest are the "
+                          "--recycle-tolerance, --seed, --seeds, --chai-second-order, --save-distogram, --save-embeddings, --msa-draw, --affinity); the rest are the "
                           "server's, given when it starts\n", a);
           return 1;
         }
@@ -584,11 +686,16 @@ int foldMain(int argc, char** argv) {
       if (jAf3 && jModel) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jAf3) { if (!jR) j.recycles = 10; if (!jS) j.samples = 5; }
       if (jModel && !applyRunDefaults(family, jR, jS, jSteps, j)) return 1;
+      if (!j.affinityChain.empty()) {
+        if (family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
+        if (j.embeddingsOnly) { fprintf(stderr, "--affinity: it folds\n"); return 1; }
+        return foldWithAffinity(input, j);
+      }
       return foldInput(input, j);
     });
     return 0;
   }
-  int code = foldInput(argv[1], o);
+  int code = o.affinityChain.empty() ? foldInput(argv[1], o) : foldWithAffinity(argv[1], o);
   if (memoryReport()) printStats();
   if (detach) { printf("af3: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
   return code;

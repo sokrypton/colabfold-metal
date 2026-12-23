@@ -88,6 +88,7 @@ Trunk makeTrunk(const float* targetFeat, int msaCap) {
   return t;
 }
 std::string MSA_DRAW = "slot";
+bool TRUNK_PAIR_F32 = false;
 // the trunk's S rows from these pool rows (upload is in stream order: the last pass has read its rows before these land)
 void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc) {
   lf::MsaPoolView pool;
@@ -772,7 +773,7 @@ void runTrunk(Trunk& t) {
     stack(nz, Cn, "trunk.pairformerBlocks.", blocks);
     lin(nz, "trunk.trunkPairOut", t.pair, pairs, Cn, t.C);
     if (reclaim) releaseScratch({"trunk.narrow"});
-  } else if (t.C % 8 == 0) {
+  } else if (!TRUNK_PAIR_F32 && t.C % 8 == 0) {
     half* zh = scratch<half>("trunk.zh", pairs * t.C);
     toHalf(t.pair, zh, pairs * t.C);
     if (reclaim) { release(t.pair); t.pair = nullptr; }

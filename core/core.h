@@ -261,6 +261,7 @@ void setProfiling(bool on);
 bool profiling();
 bool matrixUnits();      // the matrix units' kernels run here (an Apple10 GPU on macOS 26)
 float halfProductScale();   // the triangle product's scale in half (core.mm), 0 where it stays float
+void setFloatTriangleProduct(bool on);
 void profileStart();
 void profileReport(const char* stage, int top = 20);
 

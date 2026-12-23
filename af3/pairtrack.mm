@@ -224,11 +224,19 @@ void gridAttention(half* pair, const Masks& m, int n, int C, const std::string& 
 }
 
 // ---------------------------------------------------------------- transition
+static void transitionF32(float* x, size_t rows, int C, const std::string& pre, const char* scratchPrefix = "st32.");
 // LN -> SwiGLU in the first GEMM's epilogue -> the second GEMM adding into x; in row chunks
 template <class T>
 static void transitionT(T* x, size_t rows, int C, const std::string& pre, const std::string& next1,
                         const std::string& next2, const char* scratchPrefix) {
   if (isDeadTransition(pre)) return;
+  if constexpr (std::is_same<T, float>::value) {
+    if (TRUNK_PAIR_F32 && !sharedNorm(x)) {
+      takeEmitted(x, "");
+      transitionF32(x, rows, C, pre, !strcmp(scratchPrefix, "st.") ? "st32." : "tr32.");
+      return;
+    }
+  }
   size_t w1 = lenW(pre + ".transition1");
   if (w1 % (2 * (size_t)C)) die("%s.transition1 has %zu elements, not %d x 2I", pre.c_str(), w1, C);
   int I = (int)(w1 / (2 * (size_t)C));
@@ -238,10 +246,10 @@ static void transitionT(T* x, size_t rows, int C, const std::string& pre, const 
   half* xn = scratch<half>(std::string(scratchPrefix) + "xn", std::max(chunk, rp) * C);
   half* g = scratch<half>(std::string(scratchPrefix) + "g", std::max(chunk, rp) * I);
   if (padSt) {
-    static const half* zeroedXn = nullptr; static size_t zeroedRows = 0;
-    if (xn != zeroedXn || rows != zeroedRows) {
+    static const half* zeroedXn = nullptr; static size_t zeroedRows = 0; static uint64_t zeroedXnGen = 0;
+    if (xn != zeroedXn || rows != zeroedRows || M.inputGeneration() != zeroedXnGen) {
       fill(xn + rows * C, 0, (rp - rows) * C * sizeof(half));
-      zeroedXn = xn; zeroedRows = rows;
+      zeroedXn = xn; zeroedRows = rows; zeroedXnGen = M.inputGeneration();
     }
   }
   const half* wp = swigluPairs(pre + ".transition1", C, I);
@@ -310,17 +318,34 @@ void transition(half* x, size_t rows, int C, const std::string& pre, const std::
 // Mol-1's single transition in float (dialect singleTransitionF32): its single reaches 3e5 on 6MRR and the gated
 // activation 6.6e4, past half's 65504 - gemmSwiglu stores it in half, an infinity on the second pass and NaN after.
 // The LN'd input stays half; the product, the gate and the second GEMM are float
-static void transitionF32(float* x, size_t rows, int C, const std::string& pre) {
+static void transitionF32(float* x, size_t rows, int C, const std::string& pre, const char* scratchPrefix) {
   if (isDeadTransition(pre)) return;
   int I = (int)(lenW(pre + ".transition1") / (2 * (size_t)C));
   if (I % 8) die("%s: a hidden width of %d is not a multiple of 8", pre.c_str(), I);
+  if (lenW(pre + ".transition2") != (size_t)I * C) die("%s.transition2 has %zu elements", pre.c_str(), lenW(pre + ".transition2"));
+  if (TRUNK_PAIR_F32) {
+    const size_t chunk = std::min(rows, std::max<size_t>(64, ((size_t)128 << 20) / (3 * (size_t)I)));
+    const half* wp = swigluPairs(pre + ".transition1", C, I);
+    float* xn = scratch<float>(std::string(scratchPrefix) + "xnf", chunk * C);
+    float* ab = scratch<float>(std::string(scratchPrefix) + "ab", chunk * 2 * I);
+    float* g = scratch<float>(std::string(scratchPrefix) + "g", chunk * I);
+    for (size_t r0 = 0; r0 < rows; r0 += chunk) {
+      const size_t r = std::min(chunk, rows - r0);
+      ln(x + r0 * C, xn, r, C, pre + ".inputLayerNormScale", pre + ".inputLayerNormOffset");
+      Gemm G1{}; G1.X = xn; G1.tx = F32; G1.W = wp; G1.tw = F16; G1.Y = ab; G1.rows = r; G1.in = C; G1.out = 2 * I;
+      G1.label = "transition1, float"; gemm(G1);
+      run1d("af3_swiglu_f32", r * I, SwigluF32Args{ab, g, (uint)(r * I), (uint)I});
+      Gemm G2{}; G2.X = g; G2.tx = F32; G2.W = Wh(pre + ".transition2"); G2.tw = F16; G2.Y = x + r0 * C; G2.rows = r;
+      G2.in = I; G2.out = C; G2.beta = 1.f; G2.label = "transition2, float"; gemm(G2);
+    }
+    return;
+  }
   half* xn = scratch<half>("st32.xn", rows * C);
   float* ab = scratch<float>("st32.ab", rows * 2 * I);
   float* g = scratch<float>("st32.g", rows * I);
   ln(x, xn, rows, C, pre + ".inputLayerNormScale", pre + ".inputLayerNormOffset");
   linW(xn, swigluPairs(pre + ".transition1", C, I), ab, rows, C, 2 * I, 0.f, nullptr, 1.f, "single transition1, float");
   run1d("af3_swiglu_f32", rows * I, SwigluF32Args{ab, g, (uint)(rows * I), (uint)I});
-  if (lenW(pre + ".transition2") != (size_t)I * C) die("%s.transition2 has %zu elements", pre.c_str(), lenW(pre + ".transition2"));
   Gemm G{}; G.X = g; G.tx = F32; G.W = Wh(pre + ".transition2"); G.tw = F16; G.Y = x; G.rows = rows; G.in = I; G.out = C;
   G.beta = 1.f; G.label = "single transition2, float";
   gemm(G);
@@ -436,11 +461,11 @@ static void singleTrackT(float* single, const T* pair, const Masks& m, int n, in
   half* qkvg = scratch<half>("st.qkvg", np * 4 * Wd);
   half* o = scratch<half>("st.o", np * Wd);
   if (np > (size_t)n) {
-    static const half *zeroedNrm = nullptr, *zeroedO = nullptr; static int zeroedN = 0;
-    if (nrm != zeroedNrm || o != zeroedO || n != zeroedN) {
+    static const half *zeroedNrm = nullptr, *zeroedO = nullptr; static int zeroedN = 0; static uint64_t zeroedGen = 0;
+    if (nrm != zeroedNrm || o != zeroedO || n != zeroedN || M.inputGeneration() != zeroedGen) {
       fill(nrm + (size_t)n * Cs, 0, (np - n) * Cs * sizeof(half));
       fill(o + (size_t)n * Wd, 0, (np - n) * Wd * sizeof(half));
-      zeroedNrm = nrm; zeroedO = o; zeroedN = n;
+      zeroedNrm = nrm; zeroedO = o; zeroedN = n; zeroedGen = M.inputGeneration();
     }
   }
   const std::string tn = B + ".singleTransition.inputLayerNorm";

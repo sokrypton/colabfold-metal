@@ -472,12 +472,13 @@ float* buildTargetFeat() {
     tf = scratch<float>("targetFeat", (size_t)tokens * C);
     copy(tf, e.tokenAct, (size_t)tokens * C * 4);
     auto flagged = [](const char* k) -> const int* { return M.has(k) ? M.i(k) : nullptr; };
+    const uint method = M.has("batch.method") ? (uint)M.meta("batch.method") : 1u;
     run1d("af3_target_feat_sum", (size_t)tokens * C,
           TargetFeatSumArgs{tf, M.i("batch.aatype"), M.f("batch.profile"), M.f("batch.deletionMean"), flagged("batch.isDna"),
                             flagged("batch.isRna"), flagged("batch.isLigand"), flagged("batch.isModified"), W(S + "resType"),
                             W(S + "msaProfile"), W(S + "molType"), W(S + "method"), W(S + "modified"),
                             hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr,
-                            (uint)tokens, (uint)C});
+                            (uint)tokens, (uint)C, method, 0u});
   } else {
     tf = scratch<float>("targetFeat", (size_t)tokens * 447);
     run1d("af3_target_feat", (size_t)tokens * 447,

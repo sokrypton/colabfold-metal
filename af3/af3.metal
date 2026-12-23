@@ -1434,7 +1434,7 @@ kernel void af3_target_feat_sum(LF_ARGS(TargetFeatSumArgs)) {
   if (a.dnRes && a.isDna && a.isDna[token] != 0) v += (aa == 30 ? a.dnRes[c] : 0.f) + a.profile[token * 31 + 30] * a.dnProf[c];
   int mol = a.isLigand && a.isLigand[token] ? 3 : a.isRna && a.isRna[token] ? 2 : a.isDna && a.isDna[token] ? 1 : 0;
   v += a.wMol[mol * a.C + c];
-  v += a.wMethod[1 * a.C + c];                  // x-ray diffraction, the default method
+  v += a.wMethod[a.method * a.C + c];           // x-ray diffraction (1) unless batch.method says (Boltz's affinity pass: "other", 4)
   v += a.wMod[(a.isModified && a.isModified[token] ? 1 : 0) * a.C + c];
   a.tf[t] += v;
 }
@@ -2783,4 +2783,78 @@ kernel void af3_plddt37(LF_ARGS(Plddt37Args)) {
   if (t >= (ulong)a.n * a.dense * a.bins) return;
   uint b = (uint)(t % a.bins); ulong slot = t / a.bins; ulong token = slot / a.dense;
   a.out[t] = a.p37[(token * 37 + a.idx[slot]) * a.bins + b];
+}
+
+// ---------------------------------------------------------------- boltz2 affinity
+kernel void af3_affinity_mask(LF_ARGS(AffinityMaskArgs)) {
+  ulong ij = LF_INDEX;
+  if (ij >= (ulong)a.n * a.n) return;
+  uint i = (uint)(ij / a.n), j = (uint)(ij - (ulong)i * a.n);
+  float v = a.binder[i] * a.receptor[j] + a.receptor[i] * a.binder[j] + a.binder[i] * a.binder[j];
+  a.m[ij] = (!a.diagonal && i == j) ? 0.f : v;
+}
+kernel void af3_affinity_select(LF_ARGS(AffinitySelectArgs)) {
+  ulong t = LF_INDEX;
+  if (t < a.pairs * a.C) a.dst[t] = a.src[t] * a.m[t / a.C];
+}
+kernel void af3_affinity_broadcast(LF_ARGS(AffinityBroadcastArgs)) {
+  ulong t = LF_INDEX;
+  if (t >= (ulong)a.n * a.n * a.C) return;
+  ulong ij = t / a.C; uint c = (uint)(t - ij * a.C);
+  ulong i = ij / a.n, j = ij - i * a.n;
+  a.z[t] += a.row[i * a.C + c] + a.col[j * a.C + c];
+}
+kernel void af3_affinity_bin(LF_ARGS(AffinityBinArgs)) {
+  ulong ij = LF_INDEX;
+  if (ij >= (ulong)a.n * a.n) return;
+  uint i = (uint)(ij / a.n), j = (uint)(ij - (ulong)i * a.n);
+  float sq = 0.f;
+  for (int k = 0; k < 3; ++k) { float d = a.xyz[i * 3 + k] - a.xyz[j * 3 + k]; sq += d * d; }
+  float d = sqrt(sq);
+  int b = 0;
+  for (uint e = 0; e < a.ne; ++e) b += d > a.edges[e];
+  a.bins[ij] = b;
+}
+kernel void af3_affinity_embed(LF_ARGS(AffinityEmbedArgs)) {
+  ulong t = LF_INDEX;
+  if (t >= a.pairs * a.C) return;
+  ulong ij = t / a.C; uint c = (uint)(t - ij * a.C);
+  a.out[t] = a.table[(ulong)a.bins[ij] * a.C + c];
+}
+kernel void af3_affinity_concat(LF_ARGS(AffinityConcatArgs)) {
+  ulong t = LF_INDEX;
+  uint w = 2 * a.C;
+  if (t >= a.rows * w) return;
+  ulong r = t / w; uint c = (uint)(t - r * w);
+  a.out[t] = c < a.C ? a.z[r * a.C + c] : a.e[r * a.C + c - a.C];
+}
+kernel void af3_affinity_mean(LF_ARGS(AffinityMeanArgs)) {
+  uint c = (uint)LF_INDEX;
+  if (c >= a.C) return;
+  float acc = 0.f, cAcc = 0.f, den = 0.f, cDen = 0.f;
+  ulong pairs = (ulong)a.n * a.n;
+  for (ulong ij = 0; ij < pairs; ++ij) {
+    float m = a.m[ij];
+    float yA = a.z[ij * a.C + c] * m - cAcc, tA = acc + yA;
+    cAcc = (tA - acc) - yA; acc = tA;
+    float yD = m - cDen, tD = den + yD;
+    cDen = (tD - den) - yD; den = tD;
+  }
+  a.out[c] = acc / (den + 1e-7f);
+}
+kernel void af3_affinity_bias(LF_ARGS(AffinityBiasArgs)) {
+  uint c = (uint)LF_INDEX;
+  if (c >= a.n) return;
+  float v = a.y[c] + a.b[c];
+  a.y[c] = (a.relu && v < 0.f) ? 0.f : v;
+}
+kernel void af3_affinity_inputs(LF_ARGS(AffinityInputsArgs)) {
+  ulong idx = LF_INDEX;
+  if (idx >= (ulong)a.n * a.C) return;
+  uint t = (uint)(idx / a.C), c = (uint)(idx - (ulong)t * a.C);
+  float v = 0.f;
+  for (int k = 0; k < 31; ++k) v += (a.affProfile[t * 31 + k] - a.profile[t * 31 + k]) * a.wProf[k * a.C + c];
+  v -= a.delMean[t] * a.wProf[31 * a.C + c];
+  if (a.dnProf && a.isDna && a.isDna[t] != 0) v += (a.affProfile[t * 31 + 30] - a.profile[t * 31 + 30]) * a.dnProf[c];
+  a.s[idx] += v;
 }

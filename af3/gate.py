@@ -76,6 +76,13 @@ def run(name, model, inputs, fold, ref, codes=None):
     timing = re.search(r"total ([\d.]+) ms", text)
     got = {"rmsd": float(r.group(1)) if r else None, "plddt": float(m.group(1)), "ptm": m.group(2),
            "ms": float(timing.group(1)) if timing else None}
+    if "--affinity=B" in inputs:
+        a = re.search(r"^affinity: log10\(IC50 / uM\) (-?[\d.]+)\s+binder probability ([\d.]+)", text, re.M)
+        if not a or not os.path.exists(pdb[:-4] + "_affinity.json"):
+            return {"error": "no affinity result"}
+        if f"-> {cuda_gate.ATP_STANDARDISED}" not in text:
+            return {"error": "the binder was not standardised as Boltz-2 does it"}
+        got["affinity"], got["binder"] = float(a.group(1)), float(a.group(2))
     if codes is not None:
         b = subprocess.run([sys.executable, os.path.join(REPO, "af3", "bonds.py"), pdb, codes],
                            capture_output=True, text=True).stdout
@@ -130,14 +137,20 @@ def main():
             for cls in ("ligand", "nucleic"):
                 if cls in want:
                     ok = ok and cls in got and abs(got[cls] - want[cls]) <= 0.01
+            for key, tol in (("affinity", cuda_gate.TOL_AFFINITY), ("binder", cuda_gate.TOL_BINDER)):
+                if key in want:
+                    ok = ok and key in got and abs(got[key] - want[key]) <= tol
             verdict = "ok" if ok else f"MOVED (baseline {json.dumps(want)})"
             failed += not ok
         if write and "error" not in got:
-            base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic") if k in got}
+            base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic", "affinity", "binder") if k in got}
         ref100 = a100.get(name, {})
-        theirs = (f"  [A100 RMSD {ref100['rmsd']:.3f} pLDDT {ref100['plddt']:.2f}]" if ref100.get("rmsd") is not None
-                  else (f"  [A100 pLDDT {ref100['plddt']:.2f}]" if ref100 else ""))
+        aff100 = f" IC50 {ref100['affinity']:.4f} p {ref100['binder']:.4f}" if "affinity" in ref100 else ""
+        theirs = (f"  [A100 RMSD {ref100['rmsd']:.3f} pLDDT {ref100['plddt']:.2f}{aff100}]" if ref100.get("rmsd") is not None
+                  else (f"  [A100 pLDDT {ref100['plddt']:.2f}{aff100}]" if ref100 else ""))
         extra = "".join(f"{cls} {got[cls]:.3f}  " for cls in ("ligand", "nucleic") if cls in got)
+        if "affinity" in got:
+            extra += f"log10 IC50 {got['affinity']:.4f}  p {got['binder']:.4f}  "
         rmsd = f"RMSD {got['rmsd']:.3f} A  " if got.get("rmsd") is not None else "RMSD   -      "
         line = (f"{name:22s} " + (f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}"
                                    f"{got['ms']:7.1f} ms  " if "error" not in got else "") + verdict + theirs)

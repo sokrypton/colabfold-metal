@@ -1340,7 +1340,9 @@ void profileStart() {
 // product is not half-sized - seen per update at rms 4 to 97,000 and peaks of 2.5e6 (IntelliFold-2, 5CAJ; it grows
 // with the length) - but its norm is scale-free: 2^-10 keeps the smallest rms at 0.004, in half's full precision, and
 // the peak 27x under half's 65504 (a GEMM's saturating store past it)
-float halfProductScale() { return 1.f / 1024.f; }
+static bool FLOAT_TRI_PRODUCT = false;
+void setFloatTriangleProduct(bool on) { FLOAT_TRI_PRODUCT = on; }
+float halfProductScale() { return FLOAT_TRI_PRODUCT ? 0.f : 1.f / 1024.f; }
 void profileReport(const char* stage, int top) {
   Device& d = D();
   if (!d.profileOn) return;

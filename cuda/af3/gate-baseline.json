@@ -50,6 +50,13 @@
   "ptm": "0.8165",
   "rmsd": null
  },
+ "boltz2-5caj-atp-affinity": {
+  "affinity": -0.2101,
+  "binder": 0.3147,
+  "plddt": 95.59,
+  "ptm": "0.9621",
+  "rmsd": 1.745
+ },
  "boltz2-5caj-template": {
   "plddt": 97.73,
   "ptm": "0.9758",

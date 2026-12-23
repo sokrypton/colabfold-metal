@@ -14,6 +14,9 @@ bool derivedSource(const std::string& name) {
   return false;
 }
 bool halfWeight(const std::string& name, size_t elements) {
+  if (!name.rfind("affinity.", 0) && name.find(".pf.") == std::string::npos &&
+      name.find(".cond0.") == std::string::npos && name.find(".cond1.") == std::string::npos)
+    return false;
   if (elements >= 16384) return true;
   if (derivedSource(name)) return false;
   auto ends = [&](const char* tail) { size_t n = strlen(tail); return name.size() >= n && !name.compare(name.size() - n, n, tail); };
@@ -107,11 +110,13 @@ static void atomBlocks(const std::string& E) {
 void prepareWeights() {
   const bool parallel = flag("trunk.dialect.parallelPairformer");
   for (const char* stack : {"trunk.pairformerBlocks.", "trunk.pairMixerBlocks.", "trunk.msaBlocks.", "trunk.template.blocks.", "confidence.blocks.",
-                            "refiner.blocks.", "ddeConfidence.blocks."}) {
-    const bool foldStack = parallel && strcmp(stack, "trunk.template.blocks.") != 0;
+                            "refiner.blocks.", "ddeConfidence.blocks.", "affinity.m1.pf.", "affinity.m2.pf."}) {
+    const bool foldStack = parallel && strcmp(stack, "trunk.template.blocks.") != 0 && strncmp(stack, "affinity.", 9) != 0;
     for (int k = 0; M.has(stack + num(k) + ".triangleMultiplicationOutgoing.projection"); ++k)
       blockWeights(stack + num(k), foldStack);
   }
+  for (const char* m : {"affinity.m1.cond", "affinity.m2.cond"})
+    for (int t = 0; t < 2; ++t) transitionWeight(std::string(m) + num(t));
   for (const char* E : {"targetFeat.encoder", "diffusion.encoder", "diffusion.decoder"}) atomBlocks(E);
   // the diffusion conditioning's plain transitions
   const std::string P = "diffusion.conditioning";

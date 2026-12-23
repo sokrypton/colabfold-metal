@@ -110,7 +110,7 @@ struct TargetFeatArgs { CP(int) aatype; CP(float) profile; CP(float) delMean; CP
 // boltz2's: the atom columns plus six bias-free projections
 struct TargetFeatSumArgs { DP(float) tf; CP(int) aatype; CP(float) profile; CP(float) delMean; CP(int) isDna; CP(int) isRna; CP(int) isLigand;
                            CP(int) isModified; CP(float) wRes; CP(float) wProf; CP(float) wMol; CP(float) wMethod; CP(float) wMod;
-                           CP(float) dnRes; CP(float) dnProf; uint tokens, C; };   // (dn*: Boltz's DNA unknown, null before its rows)
+                           CP(float) dnRes; CP(float) dnProf; uint tokens, C, method, pad; };   // (dn*: Boltz's DNA unknown, null before its rows)
 
 // ---------------------------------------------------------------- the diffusion module
 // rows [p0, p0 + rows) of [trunk pair (Czt) | the relative one-hot (139)]
@@ -258,3 +258,15 @@ struct ExpHeun1Args { DP(float) x; DP(float) keep; CP(float) noisy; CP(float) d1
 struct ExpHeun2Args { DP(float) x; CP(float) noisy; CP(float) d1; CP(float) d2; u64 n; float c; uint pad; };
 // chai-1's pLDDT: each dense slot's logits gathered from its ATOM37 slot's (by atom name)
 struct Plddt37Args { CP(float) p37; CP(int) idx; DP(float) out; uint n, dense, bins, pad; };
+
+// ---------------------------------------------------------------- boltz2 affinity
+struct AffinityMaskArgs { CP(float) binder; CP(float) receptor; DP(float) m; uint n, diagonal; };
+struct AffinitySelectArgs { CP(float) src; CP(float) m; DP(float) dst; u64 pairs; uint C, pad; };
+struct AffinityBroadcastArgs { DP(float) z; CP(float) row; CP(float) col; uint n, C; };
+struct AffinityBinArgs { CP(float) xyz; CP(float) edges; DP(int) bins; uint n, ne; };
+struct AffinityEmbedArgs { CP(int) bins; CP(float) table; DP(float) out; u64 pairs; uint C, pad; };
+struct AffinityConcatArgs { CP(float) z; CP(float) e; DP(float) out; u64 rows; uint C, pad; };
+struct AffinityMeanArgs { CP(float) z; CP(float) m; DP(float) out; uint n, C; };
+struct AffinityBiasArgs { DP(float) y; CP(float) b; uint n, relu; };
+struct AffinityInputsArgs { DP(float) s; CP(float) profile; CP(float) delMean; CP(float) affProfile; CP(int) isDna;
+                            CP(float) wProf; CP(float) dnProf; uint n, C; };

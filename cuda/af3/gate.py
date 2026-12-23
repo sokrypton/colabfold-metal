@@ -38,6 +38,9 @@ SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE
 # RMSD may move this much (A), pLDDT this much (points) before the gate fails: an f16 path
 # reorders sums, so a kernel change that is right still moves the last digits
 TOL_RMSD, TOL_PLDDT = 0.05, 0.5
+TOL_AFFINITY, TOL_BINDER = 0.05, 0.01
+ATP_4MINUS = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)([O-])OP(=O)([O-])OP(=O)([O-])[O-])[C@@H](O)[C@H]1O"
+ATP_STANDARDISED = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)(O)OP(=O)(O)OP(=O)(O)O)[C@@H](O)[C@H]1O"
 
 
 def chain_sequence(pdb, chain):
@@ -90,6 +93,8 @@ def cases():
     # template reached the trunk at a quarter strength and this read 1.6-2.3 A where native Boltz-2 reads 0.26-0.43
     out.append(("boltz2-5caj-template", "boltz2", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
+    out.append(("boltz2-5caj-atp-affinity", "boltz2", [f"--sequence={seq}", f"--a3m={a3m}", f"--smiles={ATP_4MINUS}",
+                "--affinity=B"], [], [crystal_5caj, "A"]))
     if os.path.exists(crystal_1brs):
         a, d = chain_sequence(crystal_1brs, "A"), chain_sequence(crystal_1brs, "D")
         out.append(("af3-1brs-template", "af3",

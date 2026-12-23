@@ -124,11 +124,19 @@ def served(port, server, cases, tmp):
                 continue
             rms, top = got
             ok = rms <= TOL_RMS and top <= TOL_MAX
-            print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: rms {rms:.4f} A  max {top:.3f} A  "
+            aff_note = ""
+            if os.path.exists(cold[:-4] + "_affinity.json"):
+                wa = out[:-4] + "_affinity.json"
+                if not os.path.exists(wa) or open(wa).read() != open(cold[:-4] + "_affinity.json").read():
+                    ok = False
+                    aff_note = "  affinity DIFFERS"
+                else:
+                    aff_note = "  affinity identical"
+            print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: rms {rms:.4f} A  max {top:.3f} A{aff_note}  "
                   + ("ok" if ok else "MOVED"), flush=True)
             if not ok:
                 problems.append(f"{name} (served #{k + 1}, after {', '.join(c[0] for c in order[:k]) or 'nothing'}):"
-                                f" rms {rms:.3f} A, max {top:.2f} A from its cold fold")
+                                f" rms {rms:.3f} A, max {top:.2f} A from its cold fold{aff_note}")
     finally:
         if proc.poll() is None:
             with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
@@ -180,10 +188,18 @@ def batched(port, command, cases, tmp):
             continue
         rms, top = got
         ok = rms <= TOL_RMS and top <= TOL_MAX
-        print(f"  batched {name:24s} against its cold fold: rms {rms:.4f} A  max {top:.3f} A  " + ("ok" if ok else "MOVED"),
+        aff_note = ""
+        if os.path.exists(cold[:-4] + "_affinity.json"):
+            wa = out[:-4] + "_affinity.json"
+            if not os.path.exists(wa) or open(wa).read() != open(cold[:-4] + "_affinity.json").read():
+                ok = False
+                aff_note = "  affinity DIFFERS"
+            else:
+                aff_note = "  affinity identical"
+        print(f"  batched {name:24s} against its cold fold: rms {rms:.4f} A  max {top:.3f} A{aff_note}  " + ("ok" if ok else "MOVED"),
               flush=True)
         if not ok:
-            problems.append(f"{name} (batched): rms {rms:.3f} A, max {top:.2f} A from its cold fold")
+            problems.append(f"{name} (batched): rms {rms:.3f} A, max {top:.2f} A from its cold fold{aff_note}")
     return problems
 
 

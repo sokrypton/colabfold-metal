@@ -154,6 +154,7 @@ struct Trunk {
 };
 // --msa-draw=pass|once|prefix: which rows a trunk pass reads (shared/af3/msa-draw.js); "pass" is AF3's
 extern std::string MSA_DRAW;
+extern bool TRUNK_PAIR_F32;
 Trunk makeTrunk(const float* targetFeat, int msaCap);
 // this pass's MSA rows (t.pass's draw), gathered from the pool into the trunk's own; before each runTrunk
 void drawMsa(Trunk& t);
@@ -295,3 +296,10 @@ struct DdeConfidence { std::vector<float> plddt, pae, pde, tmTerm, tmChain; };  
 DdeConfidence ddeConfidence(Structural& st, const float* coords, int dense, int tmTokens, bool lastSample = false,
                             bool residueTokens = false);
 #include "frames.h"   // (the pTM conventions: AF3's interface TM term, the frames pTM anchors on)
+
+// ---------------------------------------------------------------- boltz2 affinity (affinity.mm)
+struct AffinityOut { float value = 0, logit = 0, prob = 0; };
+struct AffinityResult { AffinityOut m1, m2; float value = 0, prob = 0; };
+using AffinityTap = std::function<void(const std::string&, const float*, size_t)>;
+AffinityResult affinityHead(const float* trunkPair, const float* sInputs, const float* rep, const float* binder,
+                            const float* receptor, int n, const AffinityTap& tap = {});
