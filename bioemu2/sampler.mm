@@ -11,6 +11,7 @@
 // each centred on its own mean, and is the denoiser's coords_cond.
 #include "bioemu2.h"
 #include "json.h"
+#include "../cpp/structure.h"
 #include "../cpp/af3/src/rigid.cuh"     // (host code: the realigning samplers' weighted Kabsch, shared to the bit)
 #include <cmath>
 #include <cstring>
@@ -166,8 +167,40 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
   writeWhole(out, text.data(), text.size());
 }
 
-static std::string stemOf(const std::string& pdb) {
-  return pdb.size() > 4 && pdb.substr(pdb.size() - 4) == ".pdb" ? pdb.substr(0, pdb.size() - 4) : pdb;
+std::string stemOf(const std::string& pdb) {
+  return pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb)) ? pdb.substr(0, pdb.size() - 4) : pdb;
+}
+
+void writeStructure(const std::string& dir, const std::string& path, const std::vector<float>& x) {
+  if (!cifPath(path)) { writePdb(dir + "/pdb.template", path, x); return; }
+  std::ifstream in(dir + "/confidence.template.json");
+  if (!in) die("no %s/confidence.template.json (the featuriser writes it)", dir.c_str());
+  const Json j = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+  const Json* atomRows = j.get("atoms");
+  if (!atomRows) die("Re-featurise this BioEmu2 input to write mmCIF");
+  const size_t nAtoms = x.size() / 3;
+  std::vector<ScoreAtom> atoms;
+  for (const auto& row : atomRows->arr) {
+    const auto& v = row.arr;
+    if (v.size() < 8) die("confidence.template.json: malformed atom row");
+    ScoreAtom a;
+    a.slot = (size_t)v[0].num; a.chain = v[1].str; a.seq = (int)v[2].num;
+    a.res = a.comp = v[3].str; a.name = v[4].str; a.element = v[5].str;
+    a.molecule = (int)v[6].num; a.het = v[7].num != 0; a.icode = ' ';
+    if (a.slot >= nAtoms) die("bioemu2: atom slot %zu out of range (%zu)", a.slot, nAtoms);
+    atoms.push_back(a);
+  }
+  std::vector<std::pair<size_t, size_t>> bonds;
+  if (const Json* bondRows = j.get("bonds")) {
+    for (const auto& pair : bondRows->arr) {
+      if (pair.arr.size() < 2) die("confidence.template.json: malformed bond row");
+      const size_t i = (size_t)pair.arr[0].num, k = (size_t)pair.arr[1].num;
+      if (i >= atoms.size() || k >= atoms.size()) die("bioemu2: bond atom index out of range");
+      bonds.push_back({i, k});
+    }
+  }
+  try { writeCif(path, x, nullptr, atoms, bonds); }
+  catch (const std::exception& e) { die("%s", e.what()); }
 }
 // <stem>_confidences.json and <stem>_summary_confidences.json in AlphaFold 3's layout: the contact probabilities and the
 // token ids in the job's token order - and NO pLDDT, PAE or pTM, which the checkpoint has no head for: null, not invented

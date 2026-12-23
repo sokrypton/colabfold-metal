@@ -261,7 +261,7 @@ int foldInput(const Opts& given) {
     if (writing) {
       const std::string nm = stem + "_sample" + std::to_string(k) + o.out.substr(stem.size());
       std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * c.plddtAtom[a];
-      writePdb(o.dir + "/pdb.template", nm, k ? moreCoords[k - 1] : coords, &bk);
+      writeStructure(o.dir, nm, k ? moreCoords[k - 1] : coords, bk, T);
       writeConfidences(nm, T, c, contacts);
     }
     if (k == 0 || rankScore(c) > rankScore(conf)) { conf = std::move(c); best = k; }
@@ -276,7 +276,7 @@ int foldInput(const Opts& given) {
   printf("mean pLDDT %.2f  pTM %.4f", 100 * conf.meanPlddt, conf.ptm);
   if (chains) printf("  ipTM %.4f", conf.iptm);
   printf("\n");
-  writePdb(o.dir + "/pdb.template", o.out, coords, &bf);
+  writeStructure(o.dir, o.out, coords, bf, T);
   if (o.out != "/dev/null") writeConfidences(o.out, T, conf, contacts);   // (as af3's: no <stem>_*.json beside /dev/null)
   if (!conf.pairChainsIptm.empty()) {      // --confidence-arrays: cuda/ef2's five .npy beside the fold
     const size_t nc = (size_t)std::lround(std::sqrt((double)conf.pairChainsIptm.size()));

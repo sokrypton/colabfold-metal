@@ -58,6 +58,10 @@ bool SAVE_DISTOGRAM = false;   // --save-distogram: <stem>_distogram.npy, the he
 // <stem>_relaxed.pdb - on this GPU (relax.mm, relax_backend.h, relax.metal), as cuda/af2's
 bool RELAX = false;
 
+std::string outStem(const std::string& p) {
+  return p.size() > 4 && (p.substr(p.size() - 4) == ".pdb" || cifPath(p)) ? p.substr(0, p.size() - 4) : p;
+}
+
 void appendMatrix2(std::string& j, const float* m, int L) {
   j.reserve(j.size() + (size_t)L * L * 7 + 16);
   j += "[";
@@ -285,8 +289,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     t.h = {};
     if (reclaim) releaseScratch({"evo."});
     if (SAVE_EMBEDDINGS && pass + 1 == passes) {
-      const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
-        ? out.substr(0, out.size() - 4) : out;
+      const std::string stem = outStem(out);
       for (auto [name, p, shape] : {std::tuple{stem + "_single_embeddings.npy", (const float*)single, std::vector<size_t>{(size_t)L, 384}},
                                     std::tuple{stem + "_pair_embeddings.npy", (const float*)t.pair, std::vector<size_t>{(size_t)L, (size_t)L, 128}}}) {
         size_t count = 1; for (size_t d : shape) count *= d;
@@ -380,8 +383,42 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   float ptm = (float)tmScore(tm.data(), L, asym, false), iptm = chains ? (float)tmScore(tm.data(), L, asym, true) : NAN;
   double mean = 0; for (float v : plddt) mean += v; mean /= L;
   std::vector<float> pos = download(so.pos37, (size_t)L * 37 * 3);
-  std::string text = pdbText(pos, plddt, L, aatype, asym, ri, mask37);
-  writeWhole(out, text.data(), text.size());
+  const auto modelRi = ri;
+  if (M.has("output_residue_index")) ri.assign(M.hostI("output_residue_index"), M.hostI("output_residue_index") + L);
+  std::string text;
+  if (cifPath(out)) {
+    const int firstAsym = *std::min_element(asym.begin(), asym.end());
+    std::vector<ScoreAtom> atoms;
+    std::vector<float> bfactor((size_t)L * 37);
+    std::vector<int> carbon(L, -1), nitrogen(L, -1);
+    for (int i = 0; i < L; ++i) {
+      int aa = std::min(std::max(aatype[i], 0), 20);
+      for (int a = 0; a < 37; ++a) {
+        if (mask37[aa * 37 + a] == 0) continue;
+        ScoreAtom atom;
+        atom.slot = (size_t)i * 37 + a;
+        atom.chain = chainLabel(asym[i] - firstAsym + 1);
+        atom.res = atom.comp = RESTYPE3[aatype[i] > 19 ? 20 : aa];
+        atom.name = ATOM37[a]; atom.element = atom.name.substr(0, 1);
+        atom.seq = ri[i] + 1; atom.icode = ' '; atom.het = false; atom.molecule = 1;
+        if (atom.name == "C") carbon[i] = (int)atoms.size();
+        if (atom.name == "N") nitrogen[i] = (int)atoms.size();
+        atoms.push_back(atom); bfactor[atom.slot] = plddt[i];
+      }
+    }
+    // Authored numbering can have arbitrary gaps. Preserve implicit peptide
+    // topology explicitly in mmCIF, while real model-position gaps stay broken.
+    std::vector<std::pair<size_t, size_t>> links;
+    for (int i = 1; i < L; ++i)
+      if (asym[i] == asym[i - 1] && modelRi[i] == modelRi[i - 1] + 1 && carbon[i - 1] >= 0 && nitrogen[i] >= 0)
+        links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
+    try { writeCif(out, pos, bfactor.data(), atoms, links); }
+    catch (const std::exception& e) { die("%s", e.what()); }
+    if (RELAX) text = pdbText(pos, plddt, L, aatype, asym, ri, mask37);
+  } else {
+    text = pdbText(pos, plddt, L, aatype, asym, ri, mask37);
+    writeWhole(out, text.data(), text.size());
+  }
   // the chain-level scores as AlphaFold 3 defines them (ptm.h), as cuda/af2 writes them: its INTERFACE term (d0 from
   // the pair's own chains), every AF2 token a residue and so an anchor. One chain's interface d0 is every token's, so
   // its chain pTM is the pTM; a complex takes the term on the host off the last pass's logits (unified memory), as
@@ -407,8 +444,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   // The logits are re-projected rather than kept from the pass loop: that buffer is `scratch`, named and reused,
   // and reading it after the loop would be trusting that nothing else asked for the same name.
   if (RAW_CONF) {
-    const std::string stem = out.size() > 4 && out.compare(out.size() - 4, 4, ".pdb") == 0
-                                 ? out.substr(0, out.size() - 4) : out;
+    const std::string stem = outStem(out);
     float* pl = scratch<float>("head.paeRaw", pairs * 64);
     linearB(t.pair, "predicted_aligned_error_head/logits", -1, pl, pairs, 128, 64);
     mt::sync();
@@ -428,9 +464,9 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   // the confidence files (AlphaFold 3's layout): atom pLDDTs in the PDB's order, the expected PAE, the contact map where
   // the weights carry the distogram head, the token layout; the summary
   {
-    std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    std::string stem = outStem(out);
     int firstAsym = *std::min_element(asym.begin(), asym.end());
-    auto chainId = [&](int i) { return pdbChain(asym[i] - firstAsym); };
+    auto chainId = [&](int i) { return cifPath(out) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
     std::vector<float> contact;
     if (distogram) {
       float* dh = scratch<float>("head.dgramHalf", pairs * 64); float* dg = scratch<float>("head.dgram", pairs * 64);
@@ -521,7 +557,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); return 1; }
     const double r0 = now();
     std::string summary; const std::string relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary);
-    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    const std::string stem = outStem(out);
     writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), ms(r0));
   }
