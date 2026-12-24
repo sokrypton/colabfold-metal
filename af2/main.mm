@@ -186,10 +186,21 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   if (recycles >= 0) passes = std::min(passes, recycles + 1);
   float positionScale = (float)M.meta("meta/position_scale");
   int L = t.L; size_t pairs = (size_t)L * L;
+  const bool distogram = M.has("w/distogram_head/half_logits/weights");
+  if (SAVE_DISTOGRAM && !distogram) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); return 1; }
   // the fit check (core.h foldFits): what is held now - the weights and the input - and the f32 pair, MSA and extra MSA,
   // times factors measured at 522 and 1044 residues (metal/README.md)
-  if (!foldFits("af2", (double)allocated() + AF2_PAIR_FACTOR * pairs * 128 * 4
-                          + AF2_MSA_FACTOR * ((double)(t.N + t.T) * L * 256 * 4 + (double)t.E * L * 64 * 4))) return 1;
+  const double estPeak = (double)allocated() + AF2_PAIR_FACTOR * pairs * 128 * 4
+                       + AF2_MSA_FACTOR * ((double)(t.N + t.T) * L * 256 * 4 + (double)t.E * L * 64 * 4);
+  if (!foldFits("af2", estPeak)) return 1;
+  size_t tmplHeldBytes = 0;
+  if (monomerTemplates) {
+    const std::string Q = "evoformer/template_embedding/attention/query_w";
+    const size_t W = (size_t)dimW(Q, 1) * (size_t)dimW(Q, 2);
+    tmplHeldBytes = (templates == 1 ? W : (size_t)templates * 64) * pairs * sizeof(float);
+  }
+  const bool tmplOnce = LF_AF2_TMPL_ONCE && monomerTemplates && passes > 1 && !dropout.enabled
+                      && estPeak + (double)tmplHeldBytes <= (double)workingSetBytes();
   t.msa = allocT<float>((size_t)(t.N + t.T) * L * 256); t.extra = allocT<float>((size_t)std::max(t.E, 1) * L * 64);
   t.pair = allocT<float>(pairs * 128); t.pairMask = allocT<float>(pairs);
   t.msaMask = allocT<float>((size_t)(t.N + t.T) * L); t.extraMask = allocT<float>((size_t)std::max(t.E, 1) * L);
@@ -206,8 +217,6 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     if (monomerTemplates) DROP_TEMPLATE = dropMasks(L, 64, 0, templates * (int)dimW(PS + "pair_transition/transition1/weights", 0));
     printf("dropout on: seed %u\n", dropSeed);
   }
-  const bool distogram = M.has("w/distogram_head/half_logits/weights");
-  if (SAVE_DISTOGRAM && !distogram) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); return 1; }
   std::vector<int> aatype(M.hostI("aatype"), M.hostI("aatype") + L), ri(M.hostI("residue_index"), M.hostI("residue_index") + L),
                    asym(M.hostI("asym_id"), M.hostI("asym_id") + L);
   std::vector<float> seqMask(M.hostF("seq_mask"), M.hostF("seq_mask") + L);
@@ -217,6 +226,16 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   StructureOut so{};
   float* plddtLogits = allocT<float>((size_t)L * 50);
   float* paeD = allocT<float>(pairs); float* tmD = allocT<float>(pairs);
+  auto cleanup = [&]() {
+    mt::sync();
+    for (const void* p : {(const void*)t.msa, (const void*)t.extra, (const void*)t.pair, (const void*)t.pairMask, (const void*)t.msaMask,
+                          (const void*)t.extraMask, (const void*)prevRow, (const void*)prevPos, (const void*)single,
+                          (const void*)plddtLogits, (const void*)paeD, (const void*)tmD,
+                          (const void*)DROP_EXTRA.data, (const void*)DROP_MAIN.data, (const void*)DROP_TEMPLATE.data})
+      if (p) release(p);
+    DROP_EXTRA = DROP_MAIN = DROP_TEMPLATE = DropMasks{};
+    releaseScratch();
+  };
   std::vector<float> previous37, lastPos;
   std::vector<double> passRef; double passCentre[3] = {};
   int ran = passes; double converged = -1;
@@ -252,7 +271,9 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
 #endif
     embed(t, pass, prevRow, prevPos);
     if (multimer) templateEmbedding(t.pair, t.pairMask, L);
-    else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates);
+    // (the monomer's template pair stack once a fold: pass 0 makes the representations, later passes read them;
+    // not under dropout, which draws new masks each pass, nor when keeping them passes the GPU's working set)
+    else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, tmplOnce, tmplOnce && pass > 0);
     if (t.T > 0) templateRows(L, t.T, multimer, t.msa + (size_t)t.N * L * 256, t.msaMask + (size_t)t.N * L);
     // The evoformer over half activations: its residual updates are GEMMs that read and write the MSA and the pair, and
     // half moves half the bytes. Every residual is summed in float and rounded once, every norm reads the half values.
@@ -296,6 +317,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
         closeNpy(f, name);
       }
       if (EMBEDDINGS_ONLY) {
+        cleanup();
         printf("embeddings: %s_single_embeddings.npy, %s_pair_embeddings.npy (%.1f ms)\n", stem.c_str(), stem.c_str(), ms(passStart));
         return 0;
       }
@@ -509,14 +531,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   printf("  -> %s  (%d passes, %.1f ms)\n", out.c_str(), ran, foldMs);
   if (converged >= 0) printf("converged at %.2f A after %d passes\n", converged, ran);
   (void)t0;
-  mt::sync();
-  for (const void* p : {(const void*)t.msa, (const void*)t.extra, (const void*)t.pair, (const void*)t.pairMask, (const void*)t.msaMask,
-                        (const void*)t.extraMask, (const void*)prevRow, (const void*)prevPos, (const void*)single,
-                        (const void*)plddtLogits, (const void*)paeD, (const void*)tmD,
-                        (const void*)DROP_EXTRA.data, (const void*)DROP_MAIN.data, (const void*)DROP_TEMPLATE.data})
-    if (p) release(p);
-  DROP_EXTRA = DROP_MAIN = DROP_TEMPLATE = DropMasks{};
-  releaseScratch();
+  cleanup();
   if (RELAX) {   // (after the fold's buffers are given back: the relax allocates its own)
     if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); return 1; }
     const double r0 = now();

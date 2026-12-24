@@ -76,8 +76,11 @@ void transition(float* x, size_t rows, int C, const std::string& T, int blk,
                 const std::string& nextNorm = "", int nextBlk = 0);
 
 // templates (templates.mm)
+#ifndef LF_AF2_TMPL_ONCE
+#define LF_AF2_TMPL_ONCE 1
+#endif
 void templateEmbedding(float* pair, const float* pairMask, int L);
-void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T);
+void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T, bool keep = false, bool held = false);
 void templateRows(int L, int T, bool multimer, float* rows, float* rowMask);
 
 // the structure module (structure.mm)
