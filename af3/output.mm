@@ -222,7 +222,8 @@ void writeConfidenceFiles(const std::string& path, const std::vector<size_t>& or
                            s.disordered);
 }
 Scores structureScores(const std::vector<float>& x) {
-  af3out::foldAtoms();
+  const af3out::FoldAtoms& fa = af3out::foldAtoms();
+  if (af3out::protenixScores()) return {af3out::hasClashChainPairs(fa.atoms, fa.chains, x.data()), 0.0};
   af3out::StructureScores s = af3out::structureScores(x);
   return {s.clash, s.disordered};
 }

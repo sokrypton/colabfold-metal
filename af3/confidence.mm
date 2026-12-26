@@ -20,7 +20,7 @@ static void boltz2Reembed(float* pair, float* single, const Trunk& t, const floa
   ln(t.pair, pair, pairs, C, R + "zNormScale", R + "zNormOffset");
   if (lenW(R + "relPosProject") != (size_t)139 * C) die("relPosProject is not 139 x %d", C);
   RelIdx r{M.i("batch.features.residueIndex"), M.i("batch.features.tokenIndex"), M.i("batch.features.asymId"),
-           M.i("batch.features.entityId"), M.i("batch.features.symId")};
+           M.i("batch.features.entityId"), M.i("batch.features.symId"), boltz2CyclicPeriod()};
   run1d("af3_relenc", (C & 3) ? pairs * C : pairs * (C >> 2), RelEncArgs{r, W(R + "relPosProject"), pair, (uint)n, (uint)C});
   float* left = scratch<float>("conf.left", np * C); float* right = scratch<float>("conf.right", np * C);
   float* p1 = scratch<float>("conf.p1", np * C); float* p2 = scratch<float>("conf.p2", np * C);
@@ -96,7 +96,7 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
   lin(tfH, P + ".leftTargetFeatProject", left, np, F, C);
   lin(tfH, P + ".rightTargetFeatProject", right, np, F, C);
   // (rf3: its two dropped s_inputs columns at -mean/std through their own rows, the same on every token: cuda/af3)
-  if (globalNorm && hasW(P + ".leftTargetFeatProjectAbsent")) {
+  if (globalNorm && F != 449 && hasW(P + ".leftTargetFeatProjectAbsent")) {
     if (lenW(P + ".leftTargetFeatProjectAbsent") != (size_t)2 * C) die("rf3's absent target_feat rows are not 2 x %d", C);
     std::vector<float> stat = download(scratch<float>("conf.gnStat", 2), 2);
     std::vector<float> wl = download(W(P + ".leftTargetFeatProjectAbsent"), (size_t)2 * C);
@@ -243,7 +243,7 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
     auto reduceOver = [&](const std::vector<float>& tm, bool interOnly) {
       double best = -1e30; bool any = false;
       for (int i = 0; i < n; ++i) {
-        if (!frame[i]) continue;
+        if (!globalNorm && !frame[i]) continue;
         double tot = 0; int cnt = 0;
         for (int j = 0; j < n; ++j) {
           if (!(seq[i] > 0 && seq[j] > 0) || (interOnly && asymH[i] == asymH[j])) continue;
@@ -252,7 +252,7 @@ ConfidenceOut confidenceHead(Trunk& t, const float* pseudoBeta, bool lastSample)
         if (cnt && std::isnan(tot / cnt)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
         if (cnt) { any = true; best = std::max(best, tot / cnt); }
       }
-      return any ? best : NAN;
+      return any ? best : ((interOnly && globalNorm) ? 0.0 : NAN);
     };
     auto reduce = [&](bool interOnly) { return reduceOver(term, interOnly); };
     out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0)
