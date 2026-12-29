@@ -54,7 +54,7 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
       }
       fprintf(f, "%s\n", line.c_str());
     }
-    fclose(f);
+    mt::closeOut(f, path);
     return order;
   }
   static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
@@ -81,7 +81,7 @@ std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& 
               x[i * 3 + 1], x[i * 3 + 2], 1.0, bfactors ? bfactors[i] : 0.0, el);
     }
   fprintf(f, "END\n");
-  fclose(f);
+  mt::closeOut(f, path);
   return order;
 }
 
@@ -122,7 +122,7 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   j += "]}\n";
   FILE* f = mt::openOut(stem + "_confidences.json");
   fwrite(j.data(), 1, j.size(), f);
-  fclose(f);
+  mt::closeOut(f, stem + "_confidences.json");
   std::vector<int> chains;
   for (int i = 0; i < n; ++i) if (seq[i] > 0 && std::find(chains.begin(), chains.end(), asym[i]) == chains.end()) chains.push_back(asym[i]);
   std::sort(chains.begin(), chains.end());
@@ -208,7 +208,7 @@ void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& ord
   fprintf(f, "  \"ptm\": %.2f,\n  \"ranking_score\": %.2f,\n", ptm, ranking);
   fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n", fractionDisorder,
           hasClashed ? 1.0 : 0.0, meanPlddt);
-  fclose(f);
+  mt::closeOut(f, stem + "_summary_confidences.json");
 }
 }  // namespace af3out
 

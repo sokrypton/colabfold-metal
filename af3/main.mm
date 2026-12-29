@@ -399,7 +399,7 @@ int foldInput(const std::string& dir, Options o) {
     FILE* rf = openOut(stem + "_ranking_scores.csv");
     fprintf(rf, "seed,sample,ranking_score\n");
     for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
-    fclose(rf);
+    closeOut(rf, stem + "_ranking_scores.csv");
     printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, bestSample);
   }
   std::vector<size_t> order;

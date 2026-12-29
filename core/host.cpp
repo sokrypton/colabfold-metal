@@ -1,21 +1,42 @@
 // core/host.h
 #include "host.h"
+#include "core.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 
 namespace mt {
+void closeOut(FILE* f, const std::string& path) {
+  const bool bad = ferror(f) != 0;
+  const int err1 = bad ? errno : 0;
+  const int rc = fclose(f);
+  if (bad || rc != 0) {
+    const int err = rc != 0 ? (errno ? errno : EIO) : (err1 ? err1 : EIO);
+    die("cannot write %s: %s", path.c_str(), strerror(err));
+  }
+}
 void writeWhole(const std::string& path, const void* data, size_t bytes) {
-  FILE* f = fopen((path + ".tmp").c_str(), "wb");
-  if (!f) return;
-  fwrite(data, 1, bytes, f); fclose(f);
-  rename((path + ".tmp").c_str(), path.c_str());
+  if (path == "/dev/null") return;
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) die("cannot write %s: %s", path.c_str(), strerror(errno));
+  const bool wrote = (bytes == 0 || fwrite(data, 1, bytes, f) == bytes) && !ferror(f);
+  const int writeErr = wrote ? 0 : (errno ? errno : EIO);
+  const int closed = fclose(f);
+  const int closeErr = closed != 0 ? (errno ? errno : EIO) : 0;
+  if (!wrote || closed != 0 || rename(tmp.c_str(), path.c_str()) != 0) {
+    const int err = writeErr ? writeErr : (closeErr ? closeErr : (errno ? errno : EIO));
+    unlink(tmp.c_str());
+    die("cannot write %s: %s", path.c_str(), strerror(err));
+  }
 }
 bool framesDirReady(const std::string& dir) {
   for (size_t at = 1; at <= dir.size(); ++at)
@@ -23,6 +44,10 @@ bool framesDirReady(const std::string& dir) {
   struct stat st;
   if (stat(dir.c_str(), &st) || !S_ISDIR(st.st_mode)) {
     fprintf(stderr, "--frames=%s: not a directory, and one cannot be made there\n", dir.c_str());
+    return false;
+  }
+  if (access(dir.c_str(), W_OK | X_OK) != 0) {
+    fprintf(stderr, "--frames=%s: directory is not writable\n", dir.c_str());
     return false;
   }
   return true;

@@ -212,6 +212,6 @@ int writeStructure(const std::string& path, const Design& d) {
   FILE* f = mt::openOut(path);
   if (!f) die("cannot write %s", path.c_str());
   fwrite(text.data(), 1, text.size(), f);
-  fclose(f);
+  mt::closeOut(f, path);
   return (int)d.records.size();
 }

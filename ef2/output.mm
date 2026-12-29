@@ -21,7 +21,7 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
     }
     fprintf(f, "%s\n", line.c_str());
   }
-  fclose(f);
+  mt::closeOut(f, out);
 }
 
 // a square matrix as the confidence files write it: rows "[a, b, ...]" joined by ",\n  ", two decimals
@@ -59,7 +59,7 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", res[i] + 1);
   fprintf(f, "]}\n");
-  fclose(f);
+  mt::closeOut(f, stem + "_confidences.json");
   f = mt::openOut(stem + "_summary_confidences.json");
   if (!f) die("cannot write %s_summary_confidences.json", stem.c_str());
   // the chain-level fields as cuda/ef2 writes them - AlphaFold 3's (ptm.h) - chains in asym id order
@@ -82,6 +82,6 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
   fprintf(f, "], ");
   if (chains) fprintf(f, "\"ptm\": %.4f, \"iptm\": %.4f, \"mean_plddt\": %.2f}\n", conf.ptm, conf.iptm, 100 * conf.meanPlddt);
   else fprintf(f, "\"ptm\": %.4f, \"iptm\": null, \"mean_plddt\": %.2f}\n", conf.ptm, 100 * conf.meanPlddt);
-  fclose(f);
+  mt::closeOut(f, stem + "_summary_confidences.json");
 }
 
