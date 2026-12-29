@@ -8,6 +8,7 @@
 #include "host.h"
 #include "weights_dir.h"   // --weights=, and its old names rewritten
 #include "standalone_api.h"
+#include "run_flags.h"       // --samples and --seed, read strictly as every port reads them
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: cuda/ef2/make_walk.py's, the same bytes)
 #include "small_walk.h"
 #include "inference.h"     // (--lm-mask-rate and the other inference options: colabfold-cuda's header, verbatim)     // (Synthyra's ESMFold2 on ESM-C 600M/300M: the fast walk with their heads, as cuda/ef2's)
@@ -315,12 +316,8 @@ bool passesFlag(const char* a, int& passes) {
   fprintf(stderr, "--passes=N takes N >= 1\n");
   return false;
 }
-// --samples=N, 1 <= N <= 64 (cuda/ef2's)
-bool samplesFlag(const char* v, int& n) {
-  char* end = nullptr; const long k = strtol(v, &end, 10);
-  if (!*v || *end || k < 1 || k > 64) { fprintf(stderr, "--samples=N takes 1 <= N <= 64\n"); return false; }
-  n = (int)k; return true;
-}
+// --samples=N, 1 <= N <= 64, and --seed=N: read strictly (cpp/featurise/run_flags.h; cuda/ef2's)
+bool samplesFlag(const char* v, int& n) { return lf::samplesFlag(v, n, 64); }
 int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: cf-ef2 <input dir> --weights=<dir> --esmc-weights=<dir> [--out=fold.pdb]\n"); return 1; }
   std::string foldBundle, esmcBundle, serveDir;
@@ -331,7 +328,7 @@ int foldMain(int argc, char** argv) {
     if (!strncmp(a, "--weights=", 10)) foldBundle = a + 10;              // af3-any-model's esmfold2/<name>
     else if (!strncmp(a, "--esmc-weights=", 15)) esmcBundle = a + 15;    // ...and its ESM-C tower
     else if (!strncmp(a, "--out=", 6)) o.out = a + 6;
-    else if (!strncmp(a, "--seed=", 7)) { o.seed = strtoull(a + 7, nullptr, 10); o.seedGiven = true; }
+    else if (!strncmp(a, "--seed=", 7)) { if (!lf::seedFlag(a + 7, o.seed)) return 1; o.seedGiven = true; }
     else if (!strncmp(a, "--steps=", 8)) { o.sampler.steps = atoi(a + 8); o.stepsGiven = true; }
     else if (!strncmp(a, "--samples=", 10)) { if (!samplesFlag(a + 10, o.samples)) return 1; }
     else if (samplerFlag(a, o.sampler)) {}                       // --schedule=, --update=, --no-churn (diffusion.mm)
@@ -416,7 +413,7 @@ int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (f == "--defaults") jobDefaults = true;
-        else if (!f.compare(0, 7, "--seed=")) { j.seed = strtoull(f.c_str() + 7, nullptr, 10); j.seedGiven = true; }
+        else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, j.seed)) return 1; j.seedGiven = true; }
         else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (!f.compare(0, 9, "--passes=")) { jobPasses = true; if (!passesFlag(f.c_str(), j.passes)) return 1; }
