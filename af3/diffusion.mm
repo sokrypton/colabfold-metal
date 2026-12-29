@@ -645,9 +645,9 @@ void resolveMotif(bool structural) {
   SAMPLER.motifSlots.clear(); SAMPLER.motifXyz.clear();
   const std::string& file = SAMPLER.motifFile;
   if (file.empty()) return;
-  if (structural) die("--motif: not on a model with structural tokens");
+  if (structural) failJob("--motif: not on a model with structural tokens");
   std::ifstream mf(file);
-  if (!mf) die("--motif=%s: cannot read it", file.c_str());
+  if (!mf) failJob("--motif=%s: cannot read it", file.c_str());
   const int tokens = (int)M.meta("batch.tokens"), dense = metaI("batch.dense");
   // (names and chains as they are written: rf3's features name an atom token by its element alone)
   const int* names = M.hostI(M.has("batch.displayAtomNameChars") ? "batch.displayAtomNameChars" : "batch.refAtomNameChars");
@@ -657,7 +657,7 @@ void resolveMotif(bool structural) {
   while (mf >> token >> atom >> x >> y >> z) {
     // (a negative token is a whole chain, asymId -token: a ligand's atoms are a token each, so they are found by name
     // across the chain - and refused when the name is not exactly one atom of it)
-    if (token >= tokens) die("--motif: token %d of %d", token, tokens);
+    if (token >= tokens) failJob("--motif: token %d of %d", token, tokens);
     int found = -1, matches = 0;
     for (int tk = token >= 0 ? token : 0; tk < (token >= 0 ? token + 1 : tokens); ++tk) {
       if (token < 0 && asym[tk] != -token) continue;
@@ -669,10 +669,10 @@ void resolveMotif(bool structural) {
         if (name == atom) { found = (int)i; ++matches; }
       }
     }
-    if (matches != 1) die("--motif: %s %d has %d atoms named %s", token >= 0 ? "token" : "chain", token >= 0 ? token : -token, matches, atom.c_str());
+    if (matches != 1) failJob("--motif: %s %d has %d atoms named %s", token >= 0 ? "token" : "chain", token >= 0 ? token : -token, matches, atom.c_str());
     SAMPLER.motifSlots.push_back(found); SAMPLER.motifXyz.insert(SAMPLER.motifXyz.end(), {x, y, z});
   }
-  if (SAMPLER.motifSlots.size() < 3) die("--motif=%s: %zu atoms, a fit needs 3", file.c_str(), SAMPLER.motifSlots.size());
+  if (SAMPLER.motifSlots.size() < 3) failJob("--motif=%s: %zu atoms, a fit needs 3", file.c_str(), SAMPLER.motifSlots.size());
 }
 // The denoised estimate with the motif's atoms replaced: per sample, the target fitted onto the estimate's own motif
 // atoms (Kabsch, rigid.cuh, float64 on the host as cuda/af3's) and written over them. A copy - `d` is the denoiser's.
@@ -692,6 +692,29 @@ static const float* inpaintMotif(const float* d, int ns, size_t atoms) {
   return g;
 }
 static bool motifAt(double tHat) { return !SAMPLER.motifSlots.empty() && tHat > SAMPLER.motifUntil; }
+namespace {
+struct DeviceBufGuard {
+  const void* p = nullptr;
+  explicit DeviceBufGuard(const void* ptr = nullptr) : p(ptr) {}
+  DeviceBufGuard(const DeviceBufGuard&) = delete;
+  DeviceBufGuard& operator=(const DeviceBufGuard&) = delete;
+  ~DeviceBufGuard() { if (p) release(p); }
+};
+struct SampleScopeGuard {
+  std::vector<const void*> ptrs;
+  template <class T> T* track(T* p) {
+    try { ptrs.push_back(p); } catch (...) { if (p) release(p); throw; }
+    return p;
+  }
+  ~SampleScopeGuard() {
+    for (const void* p : ptrs) if (p) release(p);
+    D.plan.clear();
+    D.planAt = 0;
+    D.held.clear();
+    NS = 1;
+  }
+};
+}  // namespace
 static void sampleChai(int steps, int ns, size_t atoms, float* dX, const uint64_t* dSeeds, const float* dMask,
                        const std::vector<uint64_t>& seeds, const std::function<void(const float*, int, int)>& onStep) {
   int N = steps, T = N - 1;
@@ -707,6 +730,7 @@ static void sampleChai(int steps, int ns, size_t atoms, float* dX, const uint64_
   const double churn = SAMPLER.churn ? std::min(80.0 / N, std::sqrt(2.0) - 1.0) : 0.0;
   std::vector<float> rot = rotations(T, seeds);
   float* dRot = uploadNew(rot.data(), rot.size());
+  DeviceBufGuard rotGuard(dRot);
   float* dIn = scratch<float>("sample.noisy", all3);
   float* dG = scratch<float>("sample.grad", all3); float* dNoisy = scratch<float>("sample.noisyKeep", all3);
   run1d("af3_initial_noise", all3, InitNoiseArgs{dX, dSeeds, atoms * 3, all3, (float)levels[0], 0});
@@ -754,7 +778,6 @@ static void sampleChai(int steps, int ns, size_t atoms, float* dX, const uint64_
     const float* d2 = den(dIn, level);
     run1d("af3_chai_correct", all3, ChaiCorrectArgs{dX, d2, dG, all3, (float)level, (float)dt});
   }
-  release(dRot);
 }
 // every sample's positions, sample-major [ns][atoms][3]. AF3's sampler: each step centres the real atoms, rotates by a
 // random rotation, translates by a unit normal, injects noise and takes the Euler step - the per-atom Gaussians a
@@ -763,6 +786,7 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
                           const std::function<void(const float*, int, int)>& onStep) {
   int ns = (int)seeds.size();
   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
+  SampleScopeGuard sampleGuard;
   NS = ns;
   double gamma0 = 0.8, gammaMin = 1.0, noiseScale = 1.003, stepScale = 1.5, sigmaMin = 0.0004, sigmaMax = 160, rho = 7;
   const std::string S = "trunk.dialect.sampler.";
@@ -770,13 +794,13 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
     gamma0 = M.meta(S + "gamma0"); gammaMin = M.meta(S + "gammaMin"); noiseScale = M.meta(S + "noiseScale");
     stepScale = M.meta(S + "stepScale"); rho = M.meta(S + "rho"); sigmaMin = M.meta(S + "sigmaMin"); sigmaMax = M.meta(S + "sigmaMax");
   }
-  float* dX = allocT<float>(all3);
-  uint64_t* dSeeds = uploadNew(seeds.data(), ns);
-  float* dMask = uploadNew(mask.data(), atoms);
+  float* dX = sampleGuard.track(allocT<float>(all3));
+  uint64_t* dSeeds = sampleGuard.track(uploadNew(seeds.data(), ns));
+  float* dMask = sampleGuard.track(uploadNew(mask.data(), atoms));
   std::vector<double> levels(steps + 1);
   if (flag("trunk.dialect.chaiSampler")) {
     if (SAMPLER.multistep || SAMPLER.splitAt > 0)
-      die("chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split");
+      failJob("chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split");
     sampleChai(steps, ns, atoms, dX, dSeeds, dMask, seeds, onStep);
   } else {
     if (SAMPLER.sigmaMax > 0) sigmaMax = SAMPLER.sigmaMax;
@@ -785,7 +809,7 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
       levels[k] = SAMPLER.geometric ? 16 * std::exp(std::log(sigmaMax) + (double)k / steps * (std::log(sigmaMin) - std::log(sigmaMax)))
                                     : noiseSchedule((double)k / steps, 16, sigmaMin, sigmaMax, rho);
     if (SAMPLER.splitAt > 0) {  // two geometric segments, in A: 16 sigmaMax -> splitAt in splitAbove steps, then -> 16 sigmaMin
-      if (SAMPLER.splitAbove >= steps) die("--schedule-split: %d steps above, of %d", SAMPLER.splitAbove, steps);
+      if (SAMPLER.splitAbove >= steps) failJob("--schedule-split: %d steps above, of %d", SAMPLER.splitAbove, steps);
       const double top = std::log(16 * sigmaMax), mid = std::log(SAMPLER.splitAt), bottom = std::log(16 * sigmaMin);
       for (int k = 0; k <= steps; ++k)
         levels[k] = std::exp(k <= SAMPLER.splitAbove ? top + (double)k / SAMPLER.splitAbove * (mid - top)
@@ -794,7 +818,7 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
     // how the schedule ends (cuda/af3/src/sampler.cuh): 1 N points then a 0, 2 the last 0, 3 a 0 appended
     const int tail = M.has(S + "scheduleTail") ? (int)M.meta(S + "scheduleTail") : 0;
     if (tail != 0 && SAMPLER.splitAt > 0)
-      die("this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's endpoints", tail);
+      failJob("this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's endpoints", tail);
     if (tail != 0) {
       const int points = tail == 1 ? steps : steps + 1;
       levels.assign(points + (tail == 1 || tail == 3 ? 1 : 0), 0.0);
@@ -809,7 +833,7 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
     const bool realign = flag("trunk.dialect.realignSampler");
     if (!SAMPLER.churn) gamma0 = 0;
     std::vector<float> rot = rotations(steps, seeds);
-    float* dRot = uploadNew(rot.data(), rot.size());
+    float* dRot = sampleGuard.track(uploadNew(rot.data(), rot.size()));
     float* dNoisy = scratch<float>("sample.noisy", all3);
     run1d("af3_initial_noise", all3, InitNoiseArgs{dX, dSeeds, n3, all3, (float)levels[0], 0});
     D.plan.clear(); D.planAt = 0;      // (the levels the denoiser will see, for conditioningAhead)
@@ -866,15 +890,11 @@ std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const s
         run("af3_rigid_align", Grid{(uint32_t)ns, 1, 1}, 1024, RigidAlignArgs{dNoisy, d, dMask, dX, atoms, (float)coef, 0});
       }
     }
-    release(dRot);
   }
-  std::vector<float> out = download(dX, all3);
-  release(dX); release(dSeeds); release(dMask);
-  D.plan.clear(); D.planAt = 0; D.held.clear();
-  NS = 1;
-  return out;
+  return download(dX, all3);
 }
 void freeDiffusion() {
   releaseScratch({"dt.", "dc.", "dn.", "dec.", "diffusion.", "atomReference.", "sample.", "ab.", "enc."});
   D = Diffusion{};
+  NS = 1;
 }

@@ -165,6 +165,9 @@ static void drawDropMasks(const DropMasks& m, unsigned seed, int pass, unsigned 
 }
 int foldInput(const std::string& dir, const std::string& out, int recycles, DropoutOptions dropout = {}) {
   double t0 = now();
+  if (!M.has("meta/tokens") || !M.has("meta/msa_rows") || !M.has("meta/extra_rows") ||
+      !M.has("meta/passes") || !M.has("meta/position_scale"))
+    failJob("input is missing required meta/ scalars");
   Trunk t{};
   t.L = (int)M.meta("meta/tokens"); t.N = (int)M.meta("meta/msa_rows"); t.E = (int)M.meta("meta/extra_rows");
   t.opmFirst = M.meta("meta/opm_first", 0) != 0;
@@ -172,7 +175,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   bool multimer = M.meta("meta/multimer", 0) != 0;
   bool monomerTemplates = !multimer && templates > 0 && M.has("w/evoformer/template_embedding/attention/query_w");
   if (!multimer && templates > 0 && !monomerTemplates)
-    die("this checkpoint has no template embedder (models 3 to 5 are template-free): fold without --template");
+    failJob("this checkpoint has no template embedder (models 3 to 5 are template-free): fold without --template");
   if ((multimer || monomerTemplates) && M.has("w/evoformer/template_single_embedding/weights")) t.T = templates;
   if (dropout.enabled && multimer) { fprintf(stderr, "--use-dropout is supported only for AF2 monomers\n"); return 1; }
   if (!dropout.enabled && dropout.seed >= 0) { fprintf(stderr, "--seed on prepared features requires --use-dropout\n"); return 1; }
@@ -190,12 +193,30 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   // times factors measured at 522 and 1044 residues (metal/README.md)
   if (!foldFits("af2", (double)allocated() + AF2_PAIR_FACTOR * pairs * 128 * 4
                           + AF2_MSA_FACTOR * ((double)(t.N + t.T) * L * 256 * 4 + (double)t.E * L * 64 * 4))) return 1;
+  float *prevRow = nullptr, *prevPos = nullptr, *single = nullptr;
+  float *plddtLogits = nullptr, *paeD = nullptr, *tmD = nullptr;
+  struct Af2FoldGuard {
+    Trunk& t; float*& prevRow; float*& prevPos; float*& single;
+    float*& plddtLogits; float*& paeD; float*& tmD;
+    void reset() {
+      mt::sync();
+      for (float** p : {&t.msa, &t.extra, &t.pair, &t.pairMask, &t.msaMask, &t.extraMask,
+                        &prevRow, &prevPos, &single, &plddtLogits, &paeD, &tmD})
+        if (*p) { release(*p); *p = nullptr; }
+      for (DropMasks* d : {&DROP_EXTRA, &DROP_MAIN, &DROP_TEMPLATE}) {
+        if (d->data) release(d->data);
+        *d = DropMasks{};
+      }
+      releaseScratch();
+    }
+    ~Af2FoldGuard() { reset(); }
+  } foldGuard{t, prevRow, prevPos, single, plddtLogits, paeD, tmD};
   t.msa = allocT<float>((size_t)(t.N + t.T) * L * 256); t.extra = allocT<float>((size_t)std::max(t.E, 1) * L * 64);
   t.pair = allocT<float>(pairs * 128); t.pairMask = allocT<float>(pairs);
   t.msaMask = allocT<float>((size_t)(t.N + t.T) * L); t.extraMask = allocT<float>((size_t)std::max(t.E, 1) * L);
-  float* prevRow = allocT<float>((size_t)L * 256);      // (the pair recycles in place: embed())
-  float* prevPos = allocT<float>((size_t)L * 37 * 3);
-  float* single = allocT<float>((size_t)L * 384);
+  prevRow = allocT<float>((size_t)L * 256);      // (the pair recycles in place: embed())
+  prevPos = allocT<float>((size_t)L * 37 * 3);
+  single = allocT<float>((size_t)L * 384);
   printf("AF2 %s: %d residues, %d MSA rows, %d extra, %d passes\n", multimer ? "multimer" : "monomer", L, t.N, t.E, passes);
   int extraBlocks = (int)dimW("evoformer/extra_msa_stack/msa_transition/transition1/weights", 0);
   int mainBlocks = (int)dimW("evoformer/evoformer_iteration/msa_transition/transition1/weights", 0);
@@ -215,8 +236,8 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   bool chains = false; for (int i = 1; i < L; ++i) chains |= asym[i] != asym[0];
   float d0 = 1.24f * std::cbrt((float)std::max(L, 19) - 15.f) - 1.8f;
   StructureOut so{};
-  float* plddtLogits = allocT<float>((size_t)L * 50);
-  float* paeD = allocT<float>(pairs); float* tmD = allocT<float>(pairs);
+  plddtLogits = allocT<float>((size_t)L * 50);
+  paeD = allocT<float>(pairs); tmD = allocT<float>(pairs);
   std::vector<float> previous37, lastPos;
   std::vector<double> passRef; double passCentre[3] = {};
   int ran = passes; double converged = -1;
@@ -246,7 +267,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
         if (n && at + n <= raw.size()) upload(m->data, raw.data() + at, n);
         at += n;
       }
-      if (at != raw.size()) die("%s/masks-%d.bin: %zu bytes, this fold's masks %zu", dir, pass, raw.size(), at);
+      if (at != raw.size()) failJob("%s/masks-%d.bin: %zu bytes, this fold's masks %zu", dir, pass, raw.size(), at);
       printf("dropout: pass %d's masks from %s\n", pass, dir);
     }
 #endif
@@ -292,7 +313,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
         size_t count = 1; for (size_t d : shape) count *= d;
         std::vector<float> v = download(p, count);
         FILE* f = openNpy(name, shape);
-        if (fwrite(v.data(), sizeof(float), v.size(), f) != v.size()) die("cannot write %s", name.c_str());
+        if (fwrite(v.data(), sizeof(float), v.size(), f) != v.size()) { fclose(f); remove((name + ".tmp").c_str()); failJob("cannot write %s", name.c_str()); }
         closeNpy(f, name);
       }
       if (EMBEDDINGS_ONLY) {
@@ -444,7 +465,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
         softmaxRows(p.data(), pairs, 64);
         const std::string path = stem + "_distogram.npy";
         FILE* f = openNpy(path, {(size_t)L, (size_t)L, (size_t)64});
-        if (fwrite(p.data(), sizeof(float), p.size(), f) != p.size()) die("cannot write %s", path.c_str());
+        if (fwrite(p.data(), sizeof(float), p.size(), f) != p.size()) { fclose(f); remove((path + ".tmp").c_str()); failJob("cannot write %s", path.c_str()); }
         closeNpy(f, path);
       }
     }
@@ -509,14 +530,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   printf("  -> %s  (%d passes, %.1f ms)\n", out.c_str(), ran, foldMs);
   if (converged >= 0) printf("converged at %.2f A after %d passes\n", converged, ran);
   (void)t0;
-  mt::sync();
-  for (const void* p : {(const void*)t.msa, (const void*)t.extra, (const void*)t.pair, (const void*)t.pairMask, (const void*)t.msaMask,
-                        (const void*)t.extraMask, (const void*)prevRow, (const void*)prevPos, (const void*)single,
-                        (const void*)plddtLogits, (const void*)paeD, (const void*)tmD,
-                        (const void*)DROP_EXTRA.data, (const void*)DROP_MAIN.data, (const void*)DROP_TEMPLATE.data})
-    if (p) release(p);
-  DROP_EXTRA = DROP_MAIN = DROP_TEMPLATE = DropMasks{};
-  releaseScratch();
+  foldGuard.reset();
   if (RELAX) {   // (after the fold's buffers are given back: the relax allocates its own)
     if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); return 1; }
     const double r0 = now();
@@ -625,11 +639,12 @@ int foldMain(int argc, char** argv) {
       }
       // (a server's --seed is the default for the jobs that ask for dropout; a job's own still needs it)
       if (jobDropout.enabled && jobDropout.seed < 0) jobDropout.seed = dropout.seed;
+      struct JobCleanup {
+        double t0; bool d0, r0, x0;
+        ~JobCleanup() { M.unloadInput(); TOLERANCE = t0; SAVE_DISTOGRAM = d0; RAW_CONF = r0; RELAX = x0; }
+      } cleanup{tol0, saveDistogram0, raw0, relax0};
       M.loadInput(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: cpp/structure.h)
-      int code = foldInput(input, jobOut, jobRecycles, jobDropout);
-      M.unloadInput();
-      TOLERANCE = tol0; SAVE_DISTOGRAM = saveDistogram0; RAW_CONF = raw0; RELAX = relax0;
-      return code;
+      return foldInput(input, jobOut, jobRecycles, jobDropout);
     });
     exit(0);
   }

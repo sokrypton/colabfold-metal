@@ -32,7 +32,7 @@ extern const char* TENSOR_SOURCE;           // args.h + gemm_tensor.metal: the m
 
 FILE* openOut(const std::string& path, const char* mode) {
   FILE* f = fopen(path.c_str(), mode);
-  if (!f) die("cannot write %s: %s", path.c_str(), strerror(errno));
+  if (!f) failJob("cannot write %s: %s", path.c_str(), strerror(errno));
   return f;
 }
 void die(const char* fmt, ...) {
@@ -47,7 +47,11 @@ void die(const char* fmt, ...) {
   // 354b8e6: a Mol-1 server that ran out of memory neither exited nor answered for two hours)
   if (!SERVE_DONE_PATH.empty()) {
     const std::string tmp = SERVE_DONE_PATH + ".tmp";
-    if (FILE* f = fopen(tmp.c_str(), "w")) { fprintf(f, "1\n"); fclose(f); rename(tmp.c_str(), SERVE_DONE_PATH.c_str()); }
+    if (FILE* f = fopen(tmp.c_str(), "w")) {
+      const bool wrote = fprintf(f, "1\n") > 0;
+      const bool closed = fclose(f) == 0;
+      if (!wrote || !closed || rename(tmp.c_str(), SERVE_DONE_PATH.c_str()) != 0) unlink(tmp.c_str());
+    }
   }
   _exit(1);
 }
@@ -150,6 +154,10 @@ struct Device {
   }
   void* alloc(size_t bytes) {
     std::lock_guard<std::recursive_mutex> l(mu);
+    struct AllocNameReset {
+      const char*& ref;
+      ~AllocNameReset() { ref = nullptr; }
+    } nameReset{allocName};
     size_t n = std::max<size_t>((bytes + 255) & ~(size_t)255, 256);
     // released buffers the work in flight may still read are kept until it is done; past a bound, wait for it rather
     // than hold both (a 522-token trunk pass held 0.9 GB of them beside its own 1.9)
@@ -456,7 +464,7 @@ void* scratchBytes(const std::string& name, size_t bytes) {
   if (sh != d.sharedName.end()) {
     Device::Slot& slot = d.slots[sh->second.first];
     if (slot.bytes < bytes) {     // grown: every holder's pointer is the new buffer's
-      d.release(slot.p);
+      void* old = slot.p; slot.p = nullptr; slot.bytes = 0; d.release(old);
       d.allocName = name.c_str();
       slot.p = d.alloc(bytes);
       d.allocName = nullptr;
@@ -468,8 +476,9 @@ void* scratchBytes(const std::string& name, size_t bytes) {
   auto it = d.scratch.find(name);
   if (it != d.scratch.end()) {
     if (it->second.second >= bytes) return it->second.first;
-    d.release(it->second.first);
+    void* old = it->second.first;
     d.scratch.erase(it);
+    d.release(old);
   }
   if (!fam.empty() && bytes >= d.sharedMin) {
     // the slot: one no buffer of this family or a nested one holds - the smallest that fits, else the largest (grown)
@@ -491,7 +500,7 @@ void* scratchBytes(const std::string& name, size_t bytes) {
     }
     Device::Slot& slot = d.slots[pick];
     if (slot.bytes < bytes) {
-      if (slot.p) d.release(slot.p);
+      if (slot.p) { void* old = slot.p; slot.p = nullptr; slot.bytes = 0; d.release(old); }
       d.allocName = name.c_str();
       slot.p = d.alloc(bytes);
       d.allocName = nullptr;
