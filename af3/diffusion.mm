@@ -14,7 +14,8 @@ static const size_t CHUNK = (size_t)16 << 20;      // elements of a chunked pair
 static int round8(int n) { return (n + 7) / 8 * 8; }
 static RelIdx relIdx() {
   return {M.i("batch.features.residueIndex"), M.i("batch.features.tokenIndex"), M.i("batch.features.asymId"),
-          M.i("batch.features.entityId"), M.i("batch.features.symId")};
+          M.i("batch.features.entityId"), M.i("batch.features.symId"),
+          M.has("batch.features.cyclicPeriod") ? M.i("batch.features.cyclicPeriod") : nullptr};     // (trunk.mm's)
 }
 // the conditioning's plain transition: LN (scale, offset), SwiGLU, the projection added
 static void plainTransition(float* x, size_t rows, int C, const std::string& P, size_t padRows = 0) {
@@ -90,7 +91,7 @@ static void prepareConditioning(const float* trunkSingle, const float* trunkPair
             ChaiStructPairArgs{trunkPair, M.i("batch.features.residueIndex"), M.i("batch.features.tokenIndex"), M.i("batch.features.asymId"),
                                entityRank, symRank, W(P + ".structurePairWeights"), W(P + ".structurePairBias"),
                                M.has("batch.declaredBondMatrix") ? M.f("batch.declaredBondMatrix") : nullptr, W(P + ".structureBondWeights"), f2, p0, r,
-                               (uint)n, (uint)Czt, (uint)Cz, 0});
+                               (uint)n, (uint)Czt, (uint)Cz, 0, relIdx().cyc});
       // ...and a job's pocket and contact constraints, through the structure half's restraint rows 149..162
       addChai1Constraints(f2, r, p0, Cz, width, Czt, "chai.structure", P + ".structurePairWeights", 149);
     } else if (!split && !relpe) {

@@ -151,6 +151,11 @@ kernel void af3_outer_sum(LF_ARGS(OuterSumArgs)) {
   if (a.dropOn) add *= af3_drop(a, ij, c);
   a.pair[t] = a.left[i * a.C + c] + a.right[j * a.C + c] + add;
 }
+// the residue offset of tokens i and j, a cyclic chain's wrapped at its period (RelIdx.cyc, null: none)
+inline int af3_dres(device const int* ri, device const int* cyc, uint i, uint j, bool sameChain) {
+  int d = ri[i] - ri[j];
+  return (cyc && sameChain) ? lf_cyclic_offset(d, cyc[j]) : d;
+}
 // AF3's relative encoding (139 one-hot columns: residue offset 66, token offset 66, same entity 1, chain offset 6)
 kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
   ulong t = LF_INDEX;
@@ -160,7 +165,7 @@ kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
     uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
     const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;
     bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
-    int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
+    int c0 = sameChain ? clamp(af3_dres(a.r.ri, a.r.cyc, i, j, sameChain) + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
     bool sameResidue = sameChain && a.r.ri[i] == a.r.ri[j];
     int c1 = positionBins + (sameResidue ? clamp(a.r.ti[i] - a.r.ti[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1);
     int c3 = positionBins * 2 + 1 + (sameEntity ? clamp(a.r.sym[i] - a.r.sym[j] + maxChain, 0, 2 * maxChain) : 2 * maxChain + 1);
@@ -174,7 +179,7 @@ kernel void af3_relenc(LF_ARGS(RelEncArgs)) {
   uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
   const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2;
   bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
-  int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
+  int c0 = sameChain ? clamp(af3_dres(a.r.ri, a.r.cyc, i, j, sameChain) + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
   bool sameResidue = sameChain && a.r.ri[i] == a.r.ri[j];
   int c1 = positionBins + (sameResidue ? clamp(a.r.ti[i] - a.r.ti[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1);
   int c3 = positionBins * 2 + 1 + (sameEntity ? clamp(a.r.sym[i] - a.r.sym[j] + maxChain, 0, 2 * maxChain) : 2 * maxChain + 1);
@@ -1434,6 +1439,7 @@ kernel void af3_target_feat_sum(LF_ARGS(TargetFeatSumArgs)) {
   if (a.dnRes && a.isDna && a.isDna[token] != 0) v += (aa == 30 ? a.dnRes[c] : 0.f) + a.profile[token * 31 + 30] * a.dnProf[c];
   int mol = a.isLigand && a.isLigand[token] ? 3 : a.isRna && a.isRna[token] ? 2 : a.isDna && a.isDna[token] ? 1 : 0;
   v += a.wMol[mol * a.C + c];
+  if (a.cyc && a.wCyc && a.cyc[token] > 0) v += min((float)a.cyc[token], 1.f) * a.wCyc[c];
   v += a.wMethod[1 * a.C + c];                  // x-ray diffraction, the default method
   v += a.wMod[(a.isModified && a.isModified[token] ? 1 : 0) * a.C + c];
   a.tf[t] += v;
@@ -1450,7 +1456,7 @@ kernel void af3_pair_features(LF_ARGS(PairFeatArgs)) {
   if (c < a.Czt) { a.out[t] = a.trunkPair[ij * a.Czt + c]; return; }
   int k = (int)c - (int)a.Czt;
   bool sameChain = a.r.asym[i] == a.r.asym[j], sameEntity = a.r.ent[i] == a.r.ent[j];
-  int c0 = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
+  int c0 = sameChain ? clamp(af3_dres(a.r.ri, a.r.cyc, i, j, sameChain) + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1;
   bool sameResidue = sameChain && a.r.ri[i] == a.r.ri[j];
   int c1 = positionBins + (sameResidue ? clamp(a.r.ti[i] - a.r.ti[j] + maxIdx, 0, 2 * maxIdx) : 2 * maxIdx + 1);
   int c2 = positionBins * 2;
@@ -2418,7 +2424,7 @@ kernel void af3_chai_relenc(LF_ARGS(ChaiRelEncArgs)) {
     if (t >= (ulong)a.n * a.n * C4) return;
     uint ij = lf_udiv((uint)t, C4), c4 = (uint)t - ij * C4, i = lf_udiv(ij, a.n), j = ij - i * a.n;
     bool sameChain = a.r.asym[i] == a.r.asym[j];
-    int rss = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + 33, 0, 65) : 66;
+    int rss = sameChain ? clamp(af3_dres(a.r.ri, a.r.cyc, i, j, sameChain) + 33, 0, 65) : 66;
     int rts = sameChain && a.r.ri[i] == a.r.ri[j] ? clamp(a.r.ti[i] - a.r.ti[j] + 32, 0, 65) : 66;
     device const float4* W4 = (device const float4*)a.W;
     float4 v = ((device const float4*)a.bias)[c4] + W4[rss * C4 + c4] + W4[(67 + rts) * C4 + c4];
@@ -2435,7 +2441,7 @@ kernel void af3_chai_relenc(LF_ARGS(ChaiRelEncArgs)) {
   if (t >= (ulong)a.n * a.n * a.C) return;
   uint ij = lf_udiv((uint)t, a.C), c = (uint)t - ij * a.C, i = lf_udiv(ij, a.n), j = ij - i * a.n;
   bool sameChain = a.r.asym[i] == a.r.asym[j];
-  int rss = sameChain ? clamp(a.r.ri[i] - a.r.ri[j] + 33, 0, 65) : 66;
+  int rss = sameChain ? clamp(af3_dres(a.r.ri, a.r.cyc, i, j, sameChain) + 33, 0, 65) : 66;
   int rts = sameChain && a.r.ri[i] == a.r.ri[j] ? clamp(a.r.ti[i] - a.r.ti[j] + 32, 0, 65) : 66;
   float v = a.bias[c] + a.W[rss * a.C + c] + a.W[(67 + rts) * a.C + c];
   if (a.ce) {
@@ -2730,7 +2736,7 @@ kernel void af3_chai_struct_pair(LF_ARGS(ChaiStructPairArgs)) {
     c4 -= Czt4;
     uint i = (uint)(ij / a.n), j = (uint)(ij - (ulong)i * a.n);
     bool sameChain = a.asym[i] == a.asym[j];
-    int rss = sameChain ? clamp(a.ri[i] - a.ri[j] + 33, 0, 65) : 66;
+    int rss = sameChain ? clamp(af3_dres(a.ri, a.cyc, i, j, sameChain) + 33, 0, 65) : 66;
     int rts = sameChain && a.ri[i] == a.ri[j] ? clamp(a.ti[i] - a.ti[j] + 32, 0, 65) : 66;
     int relEntity = a.entityRank[i] - a.entityRank[j];
     int rchain = relEntity != 0 ? 5 : clamp(a.symRank[i] - a.symRank[j] + 2, 0, 4);
@@ -2749,7 +2755,7 @@ kernel void af3_chai_struct_pair(LF_ARGS(ChaiStructPairArgs)) {
   c -= a.Czt;
   uint i = (uint)(ij / a.n), j = (uint)(ij - (ulong)i * a.n);
   bool sameChain = a.asym[i] == a.asym[j];
-  int rss = sameChain ? clamp(a.ri[i] - a.ri[j] + 33, 0, 65) : 66;
+  int rss = sameChain ? clamp(af3_dres(a.ri, a.cyc, i, j, sameChain) + 33, 0, 65) : 66;
   int rts = sameChain && a.ri[i] == a.ri[j] ? clamp(a.ti[i] - a.ti[j] + 32, 0, 65) : 66;
   int relEntity = a.entityRank[i] - a.entityRank[j];
   int rchain = relEntity != 0 ? 5 : clamp(a.symRank[i] - a.symRank[j] + 2, 0, 4);

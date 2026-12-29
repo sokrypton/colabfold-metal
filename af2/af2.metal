@@ -60,7 +60,10 @@ kernel void af2_relpos(LF_ARGS(RelposArgs)) {
   uint i = lf_udiv(t, a.L), j = t - i * a.L;
   device half* o = a.out + (ulong)t * 73;
   for (int c = 0; c < 73; ++c) o[c] = (half)0.f;
-  int clipped = clamp(a.ri[i] - a.ri[j] + 32, 0, 64);
+  // a head-to-tail cyclic chain (cyc): the same-chain offset wraps at the period of j, as cuda/af2's embedPairK
+  int off = a.ri[i] - a.ri[j];
+  if (a.cyc && a.asym[i] == a.asym[j]) off = lf_cyclic_offset(off, a.cyc[j]);
+  int clipped = clamp(off + 32, 0, 64);
   o[a.asym[i] == a.asym[j] ? clipped : a.chainRows ? 65 : a.asym[i] > a.asym[j] ? 64 : 0] = (half)1.f;
   bool sameEntity = a.entity[i] == a.entity[j];
   o[66] = sameEntity ? (half)1.f : (half)0.f;

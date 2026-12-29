@@ -73,7 +73,9 @@ struct Be2ZInitTermsArgs { DP(float) z; CP(float) rows; CP(float) cols; CP(int) 
                            CP(float) wBond; CP(int) cls; CP(float) thr; CP(float) enc; CP(float) encB; CP(float) unspec;
                            CP(float) unsel; CP(float) fw; CP(float) fb; uint T, C; };
 struct Be2RelPosArgs { CP(float) pos; CP(float) tok; CP(float) ent; CP(float) chain; CP(int) asym; CP(int) entity;
-                       CP(int) res; CP(int) sym; DP(float) out; uint T, C, add, ldo; };
+                       CP(int) res; CP(int) sym; DP(float) out;
+                       CP(int) cyc;      // (each token's cyclic chain period, cyclic_period - null with no cyclic chain)
+                       uint T, C, add, ldo; };
 // the triangle's (AF3-layout) projection and gate [pairs][2C], a and b interleaved by channel -> channel-major a, b [C][pairs]
 struct Be2TriSplitArgs { CP(float) proj; CP(float) gate; DP(float) a; DP(float) b; u64 pairs; uint C, pad0; };
 struct Be2ChannelToRowsArgs { CP(float) prod; DP(float) rows; u64 pairs; uint C, pad0; };

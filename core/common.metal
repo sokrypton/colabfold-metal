@@ -17,6 +17,16 @@ inline uint lf_udiv(uint a, uint d) {
   else if ((q + 1) * d <= a) ++q;
   return q;
 }
+// a head-to-tail cyclic chain's residue offset d wrapped at its period p: d - p * round(d / p), round half to even,
+// p <= 0 leaving d - colabfold-cuda's wrapBoltz2Cyclic (rintf(__fdiv_rn(d, p))), written in integers so it is exact
+// (every |d| < p a chain can have rounds the same either way). Only a cyclic job reaches it: the division is slow here
+inline int lf_cyclic_offset(int d, int p) {
+  if (p <= 0) return d;
+  int q = d >= 0 ? d / p : -((p - 1 - d) / p);     // floor(d / p)
+  int rem = d - q * p;
+  if (2 * rem > p || (2 * rem == p && (q & 1) != 0)) q += 1;
+  return d - q * p;
+}
 inline float lf_sigmoid(float x) { return 1.f / (1.f + exp(-x)); }
 inline float lf_silu(float x) { return x / (1.f + exp(-x)); }
 // erf (Metal has none): Abramowitz and Stegun 7.1.26, |error| < 1.5e-7

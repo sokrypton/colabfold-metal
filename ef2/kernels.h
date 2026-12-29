@@ -3,7 +3,9 @@
 #include "args.h"
 
 // the relative-position features' indices and table (z_init, the diffusion's conditioning, the confidence head)
-struct RelIdx { CP(int) ri; CP(int) asym; CP(int) sym; CP(int) ent; CP(int) ti; CP(float) Wt; };
+// (cyc: each token's cyclic chain period, the featuriser's cyclic_period - null for a job with no cyclic chain; a
+// same-chain residue offset wraps at the period of token j: lf_cyclic_offset)
+struct RelIdx { CP(int) ri; CP(int) asym; CP(int) sym; CP(int) ent; CP(int) ti; CP(float) Wt; CP(int) cyc; };
 
 // a weight interleaved for gemmSwiglu: out [rows][2I] in blocks of 8 - a_0..a_7 b_0..b_7 a_8.. - from a and b rows lda apart
 struct Interleave8Args { CP(half) a; CP(half) b; DP(half) out; uint rows, I, lda, pad; };

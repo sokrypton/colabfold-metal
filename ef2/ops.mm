@@ -24,7 +24,8 @@ void linH(const half* X, const std::string& w, half* Y, size_t rows, int in, int
   gemm(g);
 }
 RelIdx relIdx() {
-  return {Ii("residue_index"), Ii("asym_id"), Ii("sym_id"), Ii("entity_id"), Ii("token_index"), F("featuriser/relPos")};
+  return {Ii("residue_index"), Ii("asym_id"), Ii("sym_id"), Ii("entity_id"), Ii("token_index"), F("featuriser/relPos"),
+          M.has("cyclic_period") ? Ii("cyclic_period") : nullptr};
 }
 const half* swigluPairs(const std::string& key, const half* w, int rows, int I) {
   return M.derived<half>("swiglu:" + key, (size_t)rows * 2 * I, [&](half* out) {
