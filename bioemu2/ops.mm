@@ -304,5 +304,6 @@ void relPos(const std::string& p, float* out, int T, int C, bool add, int ldo) {
   run1d("be2_rel_pos", (size_t)T * T * C,
         Be2RelPosArgs{Wf(p + "embed_rel_pos/weight"), Wf(p + "embed_rel_token/weight"), Wf(p + "embed_same_entity/weight"),
                       Wf(p + "embed_rel_chain/weight"), Iin("asym_id"), Iin("entity_id"), Iin("residue_index"), Iin("sym_id"),
-                      out, (uint)T, (uint)C, add ? 1u : 0u, (uint)(ldo ? ldo : C)});
+                      out, M.has("cyclic_period") ? Iin("cyclic_period") : nullptr,
+                      (uint)T, (uint)C, add ? 1u : 0u, (uint)(ldo ? ldo : C)});
 }

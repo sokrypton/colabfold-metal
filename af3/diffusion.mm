@@ -3,6 +3,7 @@
 // depend on the noise level is prepared once a fold; a denoiser call runs every in-flight sample (NS) as one batch.
 #include "af3.h"
 #include "constraint_tables.h"
+#include "run_flags.h"   // (the sampler's numeric flags, read strictly: cpp/featurise)
 #include <cmath>
 #include <algorithm>
 #include <map>
@@ -14,7 +15,8 @@ static const size_t CHUNK = (size_t)16 << 20;      // elements of a chunked pair
 static int round8(int n) { return (n + 7) / 8 * 8; }
 static RelIdx relIdx() {
   return {M.i("batch.features.residueIndex"), M.i("batch.features.tokenIndex"), M.i("batch.features.asymId"),
-          M.i("batch.features.entityId"), M.i("batch.features.symId")};
+          M.i("batch.features.entityId"), M.i("batch.features.symId"),
+          M.has("batch.features.cyclicPeriod") ? M.i("batch.features.cyclicPeriod") : nullptr};     // (trunk.mm's)
 }
 // the conditioning's plain transition: LN (scale, offset), SwiGLU, the projection added
 static void plainTransition(float* x, size_t rows, int C, const std::string& P, size_t padRows = 0) {
@@ -90,7 +92,7 @@ static void prepareConditioning(const float* trunkSingle, const float* trunkPair
             ChaiStructPairArgs{trunkPair, M.i("batch.features.residueIndex"), M.i("batch.features.tokenIndex"), M.i("batch.features.asymId"),
                                entityRank, symRank, W(P + ".structurePairWeights"), W(P + ".structurePairBias"),
                                M.has("batch.declaredBondMatrix") ? M.f("batch.declaredBondMatrix") : nullptr, W(P + ".structureBondWeights"), f2, p0, r,
-                               (uint)n, (uint)Czt, (uint)Cz, 0});
+                               (uint)n, (uint)Czt, (uint)Cz, 0, relIdx().cyc});
       // ...and a job's pocket and contact constraints, through the structure half's restraint rows 149..162
       addChai1Constraints(f2, r, p0, Cz, width, Czt, "chai.structure", P + ".structurePairWeights", 149);
     } else if (!split && !relpe) {
@@ -592,13 +594,16 @@ bool samplerFlag(const char* f, SamplerOptions& o, bool* bad) {
   if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return true; }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return true; }
   if (!strncmp(f, "--step-scale=", 13)) {
-    o.stepScale = atof(f + 13);
+    if (!lf::numberFlag("--step-scale", f + 13, o.stepScale)) { refuse(); return true; }
     if (o.stepScale <= 0) { fprintf(stderr, "--step-scale takes a positive number, not %s\n", f + 13); refuse(); }
     o.given = true; return true;
   }
   if (!strncmp(f, "--motif=", 8)) { o.motifFile = f + 8; return true; }
-  if (!strncmp(f, "--motif-until=", 14)) { o.motifUntil = atof(f + 14); return true; }
-  if (!strncmp(f, "--multistep-below=", 18)) { o.multistepBelow = atof(f + 18); o.given = true; return true; }
+  if (!strncmp(f, "--motif-until=", 14)) { if (!lf::numberFlag("--motif-until", f + 14, o.motifUntil)) refuse(); return true; }
+  if (!strncmp(f, "--multistep-below=", 18)) {
+    if (!lf::numberFlag("--multistep-below", f + 18, o.multistepBelow)) { refuse(); return true; }
+    o.given = true; return true;
+  }
   if (!strncmp(f, "--schedule-split=", 17)) {
     if (sscanf(f + 17, "%lf:%d", &o.splitAt, &o.splitAbove) != 2 || o.splitAt <= 0 || o.splitAbove < 1) {
       fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", f + 17); refuse();

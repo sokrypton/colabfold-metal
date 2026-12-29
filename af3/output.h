@@ -10,8 +10,10 @@ void setOutputInput(const std::string& dir);           // the featurised input t
 std::vector<size_t> writeStructure(const std::string& path, const std::vector<float>& x, const float* bfactors);
 void writeConfidenceFiles(const std::string& path, const std::vector<size_t>& order, int n, int dense, const ConfidenceOut& c,
                           const std::vector<float>& contact, double ranking, const Scores& s);
-Scores structureScores(const std::vector<float>& x);
+// samples: the samples a seed draws together - RoseTTAFold3's clash test divides by it (scores.cuh, hasClashChainPairs)
+Scores structureScores(const std::vector<float>& x, int samples);
 double rankingScore(double ptm, double iptm, const Scores& s);
-// the family's ipTM: protenix's (protenix2, mol1) is 0 for one chain where AF3's is undefined (scores.cuh)
+// the family's ipTM: protenix's (protenix2, mol1), chai-1's and RoseTTAFold3's are 0 for one chain where AF3's is
+// undefined (scores.cuh)
 double familyIptm(double iptm);
 int scorePdbMain(const std::string& path);

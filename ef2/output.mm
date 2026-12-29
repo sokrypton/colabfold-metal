@@ -2,6 +2,7 @@
 // (<stem>_confidences.json, <stem>_summary_confidences.json) in cuda/af3's layout, so one reader takes every port's.
 #include "ef2.h"
 #include "../cpp/structure.h"   // (chainLabel: the job's chain ids)
+#include <climits>
 #include <cmath>
 #include <fstream>
 
@@ -38,9 +39,33 @@ static void appendMatrix2(std::string& j, const float* m, int L) {
   }
   j += "]";
 }
-void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<float>& contacts) {
+// 🔴 token_res_ids ARE THE STRUCTURE'S RESIDUE NUMBERS, read off pdb.template (each atom's slot in its x and y) as writePdb
+// reads them: `residue_index` is the MODEL's position, which a job's residueNumbering does not touch - so a job numbered
+// from 101 wrote its PDB from 101 and its confidences from 1, and the two files disagreed about every token
+// (colabfold-cuda #1111, cuda/ef2's structureResidueIds; sokrypton/localfold #28, #29)
+std::vector<int> structureResidueIds(const std::string& dir, int T, int A) {
+  std::ifstream in(dir + "/pdb.template");
+  if (!in) die("no %s/pdb.template (the featuriser writes it)", dir.c_str());
+  std::vector<float> slots;
+  const std::vector<ScoreAtom> atoms = pdbAtoms(in, &slots);
+  const int* a2t = M.hostI("atom_to_token");
+  std::vector<int> ids(T, INT32_MIN);
+  for (size_t i = 0; i < atoms.size(); ++i) {
+    const long slot = std::lround(slots[i * 3]) * 1000 + std::lround(slots[i * 3 + 1]);
+    if (slot < 0 || slot >= A) die("pdb.template names atom slot %ld of %d", slot, A);
+    const int token = a2t[slot];
+    if (token < 0 || token >= T) die("pdb.template's atom slot %ld is token %d of %d", slot, token, T);
+    if (ids[token] == INT32_MIN) ids[token] = atoms[i].seq;
+  }
+  for (int t = 0; t < T; ++t)
+    if (ids[t] == INT32_MIN) die("token %d has no atom in pdb.template", t);
+  return ids;
+}
+void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<int>& res,
+                      const std::vector<float>& contacts) {
   const std::string stem = outStem(pdb);
-  std::vector<int> asym(M.hostI("asym_id"), M.hostI("asym_id") + T), res(M.hostI("residue_index"), M.hostI("residue_index") + T);
+  std::vector<int> asym(M.hostI("asym_id"), M.hostI("asym_id") + T);
+  if ((int)res.size() != T) die("token_res_ids: %zu residue numbers for %d tokens", res.size(), T);
   auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: cpp/structure.h, as cuda/ef2's)
   bool chains = false; for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
   int first = *std::min_element(asym.begin(), asym.end());
@@ -57,7 +82,7 @@ void writeConfidences(const std::string& pdb, int T, const Confidence& conf, con
   fprintf(f, "],\n \"token_chain_ids\": [");
   for (int i = 0; i < T; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", chainId(asym[i] - first + 1).c_str());
   fprintf(f, "],\n \"token_res_ids\": [");
-  for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", res[i] + 1);
+  for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", res[i]);
   fprintf(f, "]}\n");
   fclose(f);
   f = mt::openOut(stem + "_summary_confidences.json");

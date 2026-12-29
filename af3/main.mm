@@ -7,6 +7,7 @@
 //   cf-af3 --job=<job.json> --out=<pdb> [--model=boltz2] ...      (featurised in this process)
 #include "af3.h"
 #include "run_defaults.h"
+#include "run_flags.h"   // --samples, --seed, --seeds and every numeric flag, read strictly as every port reads them
 #include "af3_weights.h"
 #include "host.h"
 #include "weights_dir.h"   // --weights=, and its old names rewritten
@@ -80,7 +81,8 @@ struct FrameWriter {
 };
 
 struct Options {
-  std::string out = "fold.pdb", seedsArg, frames;
+  std::string out = "fold.pdb", frames;
+  std::vector<uint64_t> seedsArg;   // --seeds=a,b (lf::seedsFlag); empty: not given
   double recycleTolerance = 0;
   int steps = 200, recycles = 3, samples = 1, msaCap = 1024;
   uint64_t seed = 42; bool seedGiven = false, msaGiven = false;
@@ -199,10 +201,8 @@ int foldInput(const std::string& dir, Options o) {
   // the seeds: --seeds, else the job's modelSeeds, else the one seed
   std::vector<uint64_t> seeds;
   uint64_t seed = !o.seedGiven && M.has("job.seed") ? (uint64_t)M.meta("job.seed") : o.seed;
-  if (!o.seedsArg.empty()) {
-    std::stringstream ss(o.seedsArg); std::string part;
-    while (std::getline(ss, part, ',')) if (!part.empty()) seeds.push_back(strtoull(part.c_str(), nullptr, 10));
-  } else if (!o.seedGiven && M.has("job.seeds.count")) {
+  if (!o.seedsArg.empty()) seeds = o.seedsArg;
+  else if (!o.seedGiven && M.has("job.seeds.count")) {
     for (int k = 0; k < metaI("job.seeds.count"); ++k) seeds.push_back((uint64_t)M.meta("job.seeds." + num(k)));
   } else seeds.push_back(seed);
   if (o.embeddingsOnly && seeds.size() != 1) { fprintf(stderr, "--embeddings-only requires exactly one seed (no confidence ranking)\n"); return 1; }
@@ -363,7 +363,7 @@ int foldInput(const std::string& dir, Options o) {
                                     : confidenceHead(t, dBeta, lastSample);
       if (profiling()) profileReport("confidence", 30);
       confMs += ms(s1);
-      Scores ss = structureScores(xk);
+      Scores ss = structureScores(xk, o.samples);     // (a seed's samples: RoseTTAFold3's clash test reads the count, cuda/af3's)
       double score = rankingScore(ck.ptm, ck.iptm, ss);
       uint64_t sd = runs[c0 + k].first; int sk = runs[c0 + k].second;
       if (many) {
@@ -462,23 +462,23 @@ int foldMain(int argc, char** argv) {
     else if (!strncmp(a, "--family=", 9)) family = a + 9;
     else if (!strncmp(a, "--esm-weights=", 14)) esmBundle = a + 14;     // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
     else if (!strncmp(a, "--out=", 6)) o.out = a + 6;
-    else if (!strncmp(a, "--steps=", 8)) { o.steps = atoi(a + 8); setSteps = true; }
-    else if (!strncmp(a, "--recycles=", 11)) { o.recycles = atoi(a + 11); setR = true; }
-    else if (!strncmp(a, "--samples=", 10)) { o.samples = atoi(a + 10); setS = true; }
-    else if (!strncmp(a, "--msa=", 6)) { o.msaCap = atoi(a + 6); o.msaGiven = true; }
+    else if (!strncmp(a, "--steps=", 8)) { if (!lf::intFlag("--steps", a + 8, o.steps)) return 1; setSteps = true; }
+    else if (!strncmp(a, "--recycles=", 11)) { if (!lf::intFlag("--recycles", a + 11, o.recycles)) return 1; setR = true; }
+    else if (!strncmp(a, "--samples=", 10)) { if (!lf::samplesFlag(a + 10, o.samples)) return 1; setS = true; }
+    else if (!strncmp(a, "--msa=", 6)) { if (!lf::intFlag("--msa", a + 6, o.msaCap)) return 1; o.msaGiven = true; }
     else if (!strncmp(a, "--msa-draw=", 11)) {     // which rows a pass reads: pass (AF3's), once, prefix
       MSA_DRAW = a + 11;
       if (MSA_DRAW != "slot" && MSA_DRAW != "pass" && MSA_DRAW != "once" && MSA_DRAW != "prefix")
         die("--msa-draw=%s: not slot (the default), pass (AlphaFold 3's own), once or prefix", MSA_DRAW.c_str());
     }
-    else if (!strncmp(a, "--seed=", 7)) { o.seed = strtoull(a + 7, nullptr, 10); o.seedGiven = true; }
-    else if (!strncmp(a, "--seeds=", 8)) o.seedsArg = a + 8;
+    else if (!strncmp(a, "--seed=", 7)) { if (!lf::seedFlag(a + 7, o.seed)) return 1; o.seedGiven = true; }
+    else if (!strncmp(a, "--seeds=", 8)) { if (!lf::seedsFlag(a + 8, o.seedsArg)) return 1; }
     else if (!strncmp(a, "--frames=", 9)) o.frames = a + 9;
-    else if (!strncmp(a, "--recycle-tolerance=", 20)) o.recycleTolerance = atof(a + 20);
+    else if (!strncmp(a, "--recycle-tolerance=", 20)) { if (!lf::numberFlag("--recycle-tolerance", a + 20, o.recycleTolerance)) return 1; }
     else if (!strncmp(a, "--serve=", 8)) serveDir = a + 8;
     else if (!strcmp(a, "--flow")) { fprintf(stderr, "--flow: Flow was removed - every fold samples with diffusion (docs/AF3.md, \"Flow removed\")\n"); return 1; }
     else if (samplerFlag(a, SAMPLER)) {}
-    else if (!strncmp(a, "--sigma-max=", 12)) SAMPLER.sigmaMax = atof(a + 12);
+    else if (!strncmp(a, "--sigma-max=", 12)) { if (!lf::numberFlag("--sigma-max", a + 12, SAMPLER.sigmaMax)) return 1; }
     else if (!strcmp(a, "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(a, "--defaults")) modelDefaults = true;      // the model's own package's (cpp/featurise/run_defaults.h)
     else if (!strncmp(a, "--score-pdb=", 12)) return scorePdbMain(a + 12);
@@ -549,18 +549,18 @@ int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         const char* a = f.c_str();
         if (!strncmp(a, "--out=", 6)) j.out = a + 6;
-        else if (!strncmp(a, "--samples=", 10)) { j.samples = atoi(a + 10); jS = true; }
-        else if (!strncmp(a, "--steps=", 8)) { j.steps = atoi(a + 8); jSteps = true; }
+        else if (!strncmp(a, "--samples=", 10)) { if (!lf::samplesFlag(a + 10, j.samples)) return 1; jS = true; }
+        else if (!strncmp(a, "--steps=", 8)) { if (!lf::intFlag("--steps", a + 8, j.steps)) return 1; jSteps = true; }
         else if (!strcmp(a, "--af3-defaults")) jAf3 = true;
         else if (!strcmp(a, "--defaults")) jModel = true;
         else if (!strcmp(a, "--flow")) { fprintf(stderr, "--flow: Flow was removed (docs/AF3.md, \"Flow removed\")\n"); return 1; }
         else if (samplerFlag(a, SAMPLER, &badFlag)) {}
-        else if (!strncmp(a, "--sigma-max=", 12)) SAMPLER.sigmaMax = atof(a + 12);
+        else if (!strncmp(a, "--sigma-max=", 12)) { if (!lf::numberFlag("--sigma-max", a + 12, SAMPLER.sigmaMax)) return 1; }
         else if (!strncmp(a, "--frames=", 9)) j.frames = a + 9;
-        else if (!strncmp(a, "--recycles=", 11)) { j.recycles = atoi(a + 11); jR = true; }
-        else if (!strncmp(a, "--recycle-tolerance=", 20)) j.recycleTolerance = atof(a + 20);
-        else if (!strncmp(a, "--seed=", 7)) { j.seed = strtoull(a + 7, nullptr, 10); j.seedGiven = true; }
-        else if (!strncmp(a, "--seeds=", 8)) j.seedsArg = a + 8;
+        else if (!strncmp(a, "--recycles=", 11)) { if (!lf::intFlag("--recycles", a + 11, j.recycles)) return 1; jR = true; }
+        else if (!strncmp(a, "--recycle-tolerance=", 20)) { if (!lf::numberFlag("--recycle-tolerance", a + 20, j.recycleTolerance)) return 1; }
+        else if (!strncmp(a, "--seed=", 7)) { if (!lf::seedFlag(a + 7, j.seed)) return 1; j.seedGiven = true; }
+        else if (!strncmp(a, "--seeds=", 8)) { if (!lf::seedsFlag(a + 8, j.seedsArg)) return 1; }
         else if (!strcmp(a, "--chai-second-order")) CHAI_SECOND_ORDER = true;
         else if (!strcmp(a, "--save-distogram")) j.saveDistogram = true;
         else if (!strcmp(a, "--save-embeddings")) j.saveEmbeddings = true;

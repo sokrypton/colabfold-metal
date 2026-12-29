@@ -472,12 +472,19 @@ float* buildTargetFeat() {
     tf = scratch<float>("targetFeat", (size_t)tokens * C);
     copy(tf, e.tokenAct, (size_t)tokens * C * 4);
     auto flagged = [](const char* k) -> const int* { return M.has(k) ? M.i(k) : nullptr; };
+    // Boltz-2's trained cyclic row (boltz2_cyclic_conditioning, cyclic_period.clamp(max=1)): a job's cyclic chains
+    const int* cyc = flagged("batch.features.cyclicPeriod");
+    const float* wCyc = nullptr;
+    if (cyc && hasW(S + "cyclic")) {
+      if (lenW(S + "cyclic") != (size_t)C) die("target_feat cyclic weight is %zu wide, expected %d", lenW(S + "cyclic"), C);
+      wCyc = W(S + "cyclic");
+    }
     run1d("af3_target_feat_sum", (size_t)tokens * C,
           TargetFeatSumArgs{tf, M.i("batch.aatype"), M.f("batch.profile"), M.f("batch.deletionMean"), flagged("batch.isDna"),
                             flagged("batch.isRna"), flagged("batch.isLigand"), flagged("batch.isModified"), W(S + "resType"),
                             W(S + "msaProfile"), W(S + "molType"), W(S + "method"), W(S + "modified"),
                             hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr,
-                            (uint)tokens, (uint)C});
+                            (uint)tokens, (uint)C, cyc, wCyc});
   } else {
     tf = scratch<float>("targetFeat", (size_t)tokens * 447);
     run1d("af3_target_feat", (size_t)tokens * 447,

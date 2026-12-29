@@ -22,7 +22,9 @@ struct ScaleRowsHArgs { DP(half) x; DP(half) y; CP(float) mask; u64 rows; uint C
 struct CastArgs { CP(float) x; DP(half) y; u64 n; };
 
 // ---------------------------------------------------------------- the embedder
-struct RelIdx { CP(int) ri; CP(int) ti; CP(int) asym; CP(int) ent; CP(int) sym; };
+// (cyc: each token's cyclic chain period, batch.features.cyclicPeriod - null for a job with no cyclic chain; a same-chain
+// residue offset wraps at the period of token j: lf_cyclic_offset)
+struct RelIdx { CP(int) ri; CP(int) ti; CP(int) asym; CP(int) ent; CP(int) sym; CP(int) cyc; };
 // pair[i][j] = left[i] + right[j] (+ add[ij] or add[0])
 // (dropOn: protenix's MC dropout on `add`, the recycled term - element (ij, c) kept where its hash of dropKey reaches
 // dropThreshold, scaled by dropScale: shared/af3/msa-draw.js mcDropoutKeep)
@@ -110,7 +112,8 @@ struct TargetFeatArgs { CP(int) aatype; CP(float) profile; CP(float) delMean; CP
 // boltz2's: the atom columns plus six bias-free projections
 struct TargetFeatSumArgs { DP(float) tf; CP(int) aatype; CP(float) profile; CP(float) delMean; CP(int) isDna; CP(int) isRna; CP(int) isLigand;
                            CP(int) isModified; CP(float) wRes; CP(float) wProf; CP(float) wMol; CP(float) wMethod; CP(float) wMod;
-                           CP(float) dnRes; CP(float) dnProf; uint tokens, C; };   // (dn*: Boltz's DNA unknown, null before its rows)
+                           CP(float) dnRes; CP(float) dnProf; uint tokens, C;     // (dn*: Boltz's DNA unknown, null before its rows)
+                           CP(int) cyc; CP(float) wCyc; };   // (Boltz-2's cyclic conditioning row: a token's min(period, 1) times wCyc; null: none)
 
 // ---------------------------------------------------------------- the diffusion module
 // rows [p0, p0 + rows) of [trunk pair (Czt) | the relative one-hot (139)]
@@ -247,7 +250,8 @@ struct ChaiTokenFeatArgs { CP(int) aatype; CP(float) profile; CP(float) delMean;
 // chai-1's diffusion pair input beside the trunk pair: its structure token-pair features through their projection's
 // structure half, plus a bond term (rows [p0, p0 + rows))
 struct ChaiStructPairArgs { CP(float) trunkPair; CP(int) ri; CP(int) ti; CP(int) asym; CP(int) entityRank; CP(int) symRank; CP(float) Wp;
-                            CP(float) bias; CP(float) bonds; CP(float) Wb; DP(float) out; u64 p0, rows; uint n, Czt, Cz, pad; };
+                            CP(float) bias; CP(float) bonds; CP(float) Wb; DP(float) out; u64 p0, rows; uint n, Czt, Cz, pad;
+                            CP(int) cyc; };      // (cyc: RelIdx's)
 // chai-1's sampler: x' = noisy + dt g1 (g1 = (noisy - D) / tHat, kept); the second-order correction x += dt ((x - D2) /
 // level + g1) / 2
 struct ChaiEulerArgs { DP(float) x; DP(float) g1; CP(float) noisy; CP(float) d1; u64 n; float tHat, dt; };

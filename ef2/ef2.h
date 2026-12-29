@@ -140,7 +140,10 @@ Confidence confidenceHead(int T, int A, float*& zTrunk, const float* sInputs, in
 // ---------------------------------------------------------------- output (output.mm)
 void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
               const std::vector<float>* bfactor = nullptr);
-void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<float>& contacts);
+// each token's residue number as the structure writes it (pdb.template, read as writePdb reads it): token_res_ids
+std::vector<int> structureResidueIds(const std::string& dir, int T, int A);
+void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<int>& res,
+                      const std::vector<float>& contacts);
 // a fold's files are named <stem>_*: --out less its .pdb or .cif (a CIF fold wrote export.cif_confidences.json; cuda/ef2's)
 inline std::string outStem(const std::string& out) {
   const bool ext = out.size() > 4 && (!out.compare(out.size() - 4, 4, ".pdb") || !out.compare(out.size() - 4, 4, ".cif"));

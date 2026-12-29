@@ -10,6 +10,7 @@
 #include "weights_dir.h"   // --weights=, and its old names rewritten
 #include "standalone_api.h"
 #include "af2_seed.h"   // (--seed=N for --use-dropout, parsed as cuda/af2 and the featuriser parse it)
+#include "run_flags.h"   // (every numeric flag read strictly: cpp/featurise, as cuda/af2)
 #include "ptm.h"   // (cpp/featurise/ptm.h: AF3's chain-level scores, every port's definition)
 #include "../cpp/structure.h"   // (chainNames: the job's chain ids)
 #include <dirent.h>
@@ -116,6 +117,12 @@ std::string pdbText(const std::vector<float>& pos, const std::vector<float>& pld
   for (int i = 0; i < L; ++i) {
     int aa = std::min(std::max(aatype[i], 0), 20);
     char chain = pdbChain(asym[i] - firstAsym);
+    // the residue number and the insertion code's column, as cuda/af2 writes them (a job's residueNumbering can pass 9999):
+    // four columns from -999 to 9999, five past that, wrapped modulo 100000 beyond - x stays at column 31
+    long long seq = (long long)ri[i] + 1;
+    if (seq < -9999 || seq > 99999) seq = ((seq % 100000) + 100000) % 100000;
+    char res[16];
+    snprintf(res, sizeof res, seq >= -999 && seq <= 9999 ? "%4d    " : "%5d   ", (int)seq);
     for (int a = 0; a < 37; ++a) {
       if (mask37[aa * 37 + a] == 0) continue;
       const float* p = &pos[((size_t)i * 37 + a) * 3];
@@ -124,9 +131,9 @@ std::string pdbText(const std::vector<float>& pos, const std::vector<float>& pld
         double c[3] = {p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]};
         for (int d = 0; d < 3; ++d) q[d] = R[d * 3] * c[0] + R[d * 3 + 1] * c[1] + R[d * 3 + 2] * c[2] + ref[d];
       }
-      snprintf(line, sizeof line, "ATOM  %5d %-4s %3s %c%4d    %8.3f%8.3f%8.3f%6.2f%6.2f           %c\n", serial++,
+      snprintf(line, sizeof line, "ATOM  %5d %-4s %3s %c%s%8.3f%8.3f%8.3f%6.2f%6.2f           %c\n", serial++,
                strlen(ATOM37[a]) < 4 ? (std::string(" ") + ATOM37[a]).c_str() : ATOM37[a], RESTYPE3[aatype[i] > 19 ? 20 : aa],
-               chain, ri[i] + 1, q[0], q[1], q[2], 1.0, plddt[i], ATOM37[a][0]);
+               chain, res, q[0], q[1], q[2], 1.0, plddt[i], ATOM37[a][0]);
       out += line;
     }
   }
@@ -210,6 +217,16 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   if (SAVE_DISTOGRAM && !distogram) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); return 1; }
   std::vector<int> aatype(M.hostI("aatype"), M.hostI("aatype") + L), ri(M.hostI("residue_index"), M.hostI("residue_index") + L),
                    asym(M.hostI("asym_id"), M.hostI("asym_id") + L);
+  // 🔴 THE STRUCTURE'S RESIDUE NUMBERS: the featuriser's output_residue_index (0-based; a job's residueNumbering) where it
+  // wrote one, else the model's positions - written into the final PDB and token_res_ids, as cuda/af2 does (6f51a8b1).
+  // residue_index stays the MODEL's (the fold, and each --frames pass, read it as cuda/af2's do). Reported by Kieran Didi
+  // in colabfold-metal #51: a numbered job's PDB and confidences here counted from 1
+  std::vector<int> outRi = ri;
+  if (M.has("output_residue_index")) {
+    if (M.len("output_residue_index") != (size_t)L)
+      die("output_residue_index has %zu entries for %d residues", M.len("output_residue_index"), L);
+    outRi.assign(M.hostI("output_residue_index"), M.hostI("output_residue_index") + L);
+  }
   std::vector<float> seqMask(M.hostF("seq_mask"), M.hostF("seq_mask") + L);
   const float* mask37 = M.hostF("c/atom37_mask");
   bool chains = false; for (int i = 1; i < L; ++i) chains |= asym[i] != asym[0];
@@ -380,7 +397,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
   float ptm = (float)tmScore(tm.data(), L, asym, false), iptm = chains ? (float)tmScore(tm.data(), L, asym, true) : NAN;
   double mean = 0; for (float v : plddt) mean += v; mean /= L;
   std::vector<float> pos = download(so.pos37, (size_t)L * 37 * 3);
-  std::string text = pdbText(pos, plddt, L, aatype, asym, ri, mask37);
+  std::string text = pdbText(pos, plddt, L, aatype, asym, outRi, mask37);
   writeWhole(out, text.data(), text.size());
   // the chain-level scores as AlphaFold 3 defines them (ptm.h), as cuda/af2 writes them: its INTERFACE term (d0 from
   // the pair's own chains), every AF2 token a residue and so an anchor. One chain's interface d0 is every token's, so
@@ -466,7 +483,7 @@ int foldInput(const std::string& dir, const std::string& out, int recycles, Drop
     j += ",\n \"token_chain_ids\": [";
     for (int i = 0; i < L; ++i) { j += i ? ", \"" : "\""; j += chainId(i); j += "\""; }
     j += "],\n \"token_res_ids\": [";
-    for (int i = 0; i < L; ++i) { j += i ? ", " : ""; j += std::to_string(ri[i] + 1); }
+    for (int i = 0; i < L; ++i) { j += i ? ", " : ""; j += std::to_string((long long)outRi[i] + 1); }   // (the PDB's numbers)
     j += "]}\n";
     writeWhole(stem + "_confidences.json", j.data(), j.size());
     // the summary, in cuda/af2's layout: chain_ptm, chain_iptm (a complex), chain_pair_iptm, chain_pair_pae_min and
@@ -539,8 +556,8 @@ int foldMain(int argc, char** argv) {
     const char* a = argv[i];
     if (!strncmp(a, "--weights=", 10)) bundleDir = a + 10;   // af3-any-model's alphafold2/<model>
     else if (!strncmp(a, "--out=", 6)) out = a + 6;
-    else if (!strncmp(a, "--recycles=", 11)) recycles = atoi(a + 11);
-    else if (!strncmp(a, "--tolerance=", 12)) TOLERANCE = atof(a + 12);
+    else if (!strncmp(a, "--recycles=", 11)) { if (!lf::intFlag("--recycles", a + 11, recycles)) return 1; }
+    else if (!strncmp(a, "--tolerance=", 12)) { if (!lf::numberFlag("--tolerance", a + 12, TOLERANCE)) return 1; }
     else if (!strncmp(a, "--frames=", 9)) FRAMES_DIR = a + 9;
     else if (!strncmp(a, "--serve=", 8)) serveDir = a + 8;
     else if (!strncmp(a, "--wait-input", 12)) waitInput = true;
@@ -607,8 +624,8 @@ int foldMain(int argc, char** argv) {
       DropoutOptions jobDropout{dropout.enabled};
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
-        else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);
-        else if (!f.compare(0, 12, "--tolerance=")) TOLERANCE = atof(f.c_str() + 12);
+        else if (!f.compare(0, 11, "--recycles=")) { if (!lf::intFlag("--recycles", f.c_str() + 11, jobRecycles)) return 1; }
+        else if (!f.compare(0, 12, "--tolerance=")) { if (!lf::numberFlag("--tolerance", f.c_str() + 12, TOLERANCE)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (f == "--save-distogram") SAVE_DISTOGRAM = true;
         else if (f == "--use-dropout") jobDropout.enabled = true;

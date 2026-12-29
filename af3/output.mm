@@ -221,9 +221,9 @@ void writeConfidenceFiles(const std::string& path, const std::vector<size_t>& or
   af3out::writeConfidences(path, order, n, dense, c.plddt, c.pae, c.tmTerm, contact, c.ptm, c.iptm, ranking, c.meanPlddt, s.clash,
                            s.disordered);
 }
-Scores structureScores(const std::vector<float>& x) {
+Scores structureScores(const std::vector<float>& x, int samples) {
   af3out::foldAtoms();
-  af3out::StructureScores s = af3out::structureScores(x);
+  af3out::StructureScores s = af3out::structureScores(x, samples);
   return {s.clash, s.disordered};
 }
 double familyIptm(double iptm) { return af3out::familyIptm(iptm); }

@@ -3,10 +3,15 @@
 // math (lf_udiv: no integer divider), simdgroup reductions, threadgroup tiles within 32 KB.
 
 // ---------------------------------------------------------------- relative positions (139 bins, summed rows)
+// the residue offset of tokens i and j, a cyclic chain's wrapped at its period (RelIdx.cyc, null: none) - cuda/ef2's
+inline int ef2_dres(constant RelIdx& r, uint i, uint j, bool sameChain) {
+  int d = r.ri[i] - r.ri[j];
+  return (r.cyc && sameChain) ? lf_cyclic_offset(d, r.cyc[j]) : d;
+}
 inline float4 relPosAt4(constant RelIdx& r, uint i, uint j, uint c, uint C) {
   const int rb = 32, cb = 2;
   bool sameChain = r.asym[i] == r.asym[j], sameRes = r.ri[i] == r.ri[j];
-  int b0 = sameChain ? clamp(r.ri[i] - r.ri[j] + rb, 0, 2 * rb) : 2 * rb + 1;
+  int b0 = sameChain ? clamp(ef2_dres(r, i, j, sameChain) + rb, 0, 2 * rb) : 2 * rb + 1;
   int b1 = sameChain && sameRes ? clamp(r.ti[i] - r.ti[j] + rb, 0, 2 * rb) : 2 * rb + 1;
   int b3 = sameChain ? 2 * cb + 1 : clamp(r.sym[i] - r.sym[j] + cb, 0, 2 * cb);
   const int w = 2 * rb + 2;
@@ -922,7 +927,7 @@ kernel void ef2_join_pair_rel(LF_ARGS(JoinPairRelArgs)) {
     const uint p = (uint)a.p0 + row, i = lf_udiv(p, a.T), j = p - i * a.T;
     const int rb = 32, cb = 2, w = 2 * rb + 2;
     const bool sameChain = a.rel.asym[i] == a.rel.asym[j], sameRes = a.rel.ri[i] == a.rel.ri[j], sameEnt = a.rel.ent[i] == a.rel.ent[j];
-    const int b0 = sameChain ? clamp(a.rel.ri[i] - a.rel.ri[j] + rb, 0, 2 * rb) : 2 * rb + 1;
+    const int b0 = sameChain ? clamp(ef2_dres(a.rel, i, j, sameChain) + rb, 0, 2 * rb) : 2 * rb + 1;
     const int b1 = sameChain && sameRes ? clamp(a.rel.ti[i] - a.rel.ti[j] + rb, 0, 2 * rb) : 2 * rb + 1;
     const int b3 = sameChain ? 2 * cb + 1 : clamp(a.rel.sym[i] - a.rel.sym[j] + cb, 0, 2 * cb);
     device const float4* zr = (device const float4*)(a.z + (ulong)p * 256);

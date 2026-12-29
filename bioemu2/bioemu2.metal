@@ -872,7 +872,10 @@ kernel void be2_rel_pos(LF_ARGS(Be2RelPosArgs)) {
   uint c = (uint)(t % a.C); ulong ij = t / a.C; int i = (int)(ij / a.T), j = (int)(ij % a.T);
   const int rmax = 32, smax = 2;
   bool sameChain = a.asym[i] == a.asym[j], sameRes = a.res[i] == a.res[j], sameEnt = a.entity[i] == a.entity[j];
-  int dRes = sameChain ? clamp(a.res[i] - a.res[j] + rmax, 0, 2 * rmax) : 2 * rmax + 1;
+  // (a head-to-tail cyclic chain's residue offset wraps at its period, that of token j - cuda/bioemu2's relResOffset)
+  int d = a.res[i] - a.res[j];
+  if (a.cyc && sameChain) d = lf_cyclic_offset(d, a.cyc[j]);
+  int dRes = sameChain ? clamp(d + rmax, 0, 2 * rmax) : 2 * rmax + 1;
   int dTok = sameChain && sameRes ? clamp(i - j + rmax, 0, 2 * rmax) : 2 * rmax + 1;
   int dChain = sameEnt ? clamp(a.sym[i] - a.sym[j] + smax, 0, 2 * smax) : 2 * smax + 1;
   float v = a.pos[(ulong)dRes * a.C + c] + a.tok[(ulong)dTok * a.C + c] + (sameEnt ? a.ent[c] : 0.f)
