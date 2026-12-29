@@ -206,27 +206,33 @@ kernel void rx_clashes(constant RxClashArgs& a [[buffer(0)]], uint2 tg [[threadg
 // 256 threads a threadgroup, `groups` of them striding over the n3 floats; a kernel's N per-thread sums reduced to
 // one per threadgroup, out[q * 128 + group]
 #define RX_LB_FOR(k) for (uint k = group * 256 + tid; k < a.n3; k += a.groups * 256)
-template <int N> inline void rxPartials(thread const float (&v)[N], device float* out, uint group, uint tid, ushort w, ushort l,
+#define RX_MAX_WARPS 32u
+template <int N> inline void rxPartials(thread const float (&v)[N], device float* out, uint group, uint tid, ushort w, ushort l, ushort nw,
                                         threadgroup float (*sh)[N]) {
-  LF_UNROLL for (int q = 0; q < N; q++) { const float s = simd_sum(v[q]); if (l == 0) sh[w][q] = s; }
+  LF_UNROLL for (int q = 0; q < N; q++) { const float s = simd_sum(v[q]); if (l == 0 && w < RX_MAX_WARPS) sh[w][q] = s; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < (uint)N) { float t = 0; for (int k = 0; k < 8; k++) t += sh[k][tid]; out[tid * 128 + group] = t; }
+  if (tid < (uint)N) {
+    const uint count = min((uint)nw, RX_MAX_WARPS);
+    float t = 0; for (uint k = 0; k < count; k++) t += sh[k][tid];
+    out[tid * 128 + group] = t;
+  }
 }
 #define RX_LB_ARGS constant RxLbArgs& a [[buffer(0)]], uint group [[threadgroup_position_in_grid]], \
-  uint tid [[thread_index_in_threadgroup]], ushort w [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]
+  uint tid [[thread_index_in_threadgroup]], ushort w [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]], \
+  ushort nw [[simdgroups_per_threadgroup]]
 // a trial: x = xp + step d, the forces zeroed for the evaluation
 kernel void rx_lb_trial(RX_LB_ARGS) { RX_LB_FOR(k) { a.x[k] = a.xp[k] + a.step * a.d[k]; a.f[k] = 0; } }
 // its gradient (zero on an atom the mask holds fixed) and g.d
 kernel void rx_lb_grad(RX_LB_ARGS) {
-  threadgroup float sh[8][1]; float v[1] = {0};
+  threadgroup float sh[RX_MAX_WARPS][1]; float v[1] = {0};
   RX_LB_FOR(k) { const float gk = (!a.mask || a.mask[k / 3]) ? -a.f[k] : 0.f; a.g[k] = gk; v[0] += gk * a.d[k]; }
-  rxPartials<1>(v, a.out, group, tid, w, l, sh);
+  rxPartials<1>(v, a.out, group, tid, w, l, nw, sh);
 }
 // the start: xp = x, gp = g, d = 0, and |x0 + x|^2, |g|^2
 kernel void rx_lb_start(RX_LB_ARGS) {
-  threadgroup float sh[8][2]; float v[2] = {0, 0};
+  threadgroup float sh[RX_MAX_WARPS][2]; float v[2] = {0, 0};
   RX_LB_FOR(k) { a.xp[k] = a.x[k]; a.gp[k] = a.g[k]; const float p = a.x0[k] + a.x[k]; v[0] += p * p; v[1] += a.g[k] * a.g[k]; }
-  rxPartials<2>(v, a.out, group, tid, w, l, sh);
+  rxPartials<2>(v, a.out, group, tid, w, l, nw, sh);
 }
 kernel void rx_lb_steepest(RX_LB_ARGS) { RX_LB_FOR(k) a.d[k] = -a.step * a.g[k]; }   // (d = -s g)
 kernel void rx_lb_copy_back(RX_LB_ARGS) { RX_LB_FOR(k) { a.x[k] = a.xp[k]; a.g[k] = a.gp[k]; } }   // (revert)
@@ -235,7 +241,7 @@ kernel void rx_lb_begin(RX_LB_ARGS) { RX_LB_FOR(k) { a.xp[k] = a.x[k]; a.d[k] = 
 // xp = x, gp = g; the sums |x0 + x|^2, |g|^2, y.s, y.y, s.g, y.g, and with each older pair t < bound (slot (e - t) mod 6):
 // s_e.y_t, s_t.y_e, y_e.y_t, s_t.g, y_t.g - 31 of them
 kernel void rx_lb_update1(RX_LB_ARGS) {
-  threadgroup float sh[8][31]; float acc[31];
+  threadgroup float sh[RX_MAX_WARPS][31]; float acc[31];
   LF_UNROLL for (int q = 0; q < 31; q++) acc[q] = 0;
   device float* se = a.S + (ulong)a.e * a.n3; device float* ye = a.Y + (ulong)a.e * a.n3;
   RX_LB_FOR(k) {
@@ -248,15 +254,15 @@ kernel void rx_lb_update1(RX_LB_ARGS) {
       q[0] += sk * yu; q[1] += su * yk; q[2] += yk * yu; q[3] += su * gk; q[4] += yu * gk;
     }
   }
-  rxPartials<31>(acc, a.out, group, tid, w, l, sh);
+  rxPartials<31>(acc, a.out, group, tid, w, l, nw, sh);
 }
 // pass 2, the recursion's coefficients from the host: d = -gamma g + sum_t (cs_t s_t + cy_t y_t), and g.d
 kernel void rx_lb_update2(RX_LB_ARGS) {
-  threadgroup float sh[8][1]; float v[1] = {0};
+  threadgroup float sh[RX_MAX_WARPS][1]; float v[1] = {0};
   RX_LB_FOR(k) {
     const float gk = a.g[k]; float dk = -a.gamma * gk;
     LF_UNROLL for (uint t = 0; t < 6; t++) if (t < a.bound) { const uint slot = (a.e + 6 - t) % 6; dk += a.cs[t] * a.S[(ulong)slot * a.n3 + k] + a.cy[t] * a.Y[(ulong)slot * a.n3 + k]; }
     a.d[k] = dk; v[0] += gk * dk;
   }
-  rxPartials<1>(v, a.out, group, tid, w, l, sh);
+  rxPartials<1>(v, a.out, group, tid, w, l, nw, sh);
 }

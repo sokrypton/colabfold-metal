@@ -7,7 +7,7 @@ using namespace metal;
 // a kernel's arguments and its linear index over a grid folded into y (core.h's grid1d)
 #define LF_ARGS(T) constant T& a [[buffer(0)]], uint3 _tg [[threadgroup_position_in_grid]], \
   uint3 _ng [[threadgroups_per_grid]], uint _tid [[thread_index_in_threadgroup]], uint3 _tpg [[threads_per_threadgroup]]
-#define LF_INDEX ((ulong)(_tg.y * _ng.x + _tg.x) * _tpg.x + _tid)
+#define LF_INDEX (((ulong)_tg.y * _ng.x + _tg.x) * _tpg.x + _tid)
 // a 32-bit unsigned division by a runtime divisor: Apple's GPUs have no integer divider, and `a / d` is a software
 // routine - a float reciprocal and one correction instead, exact for a < 2^24
 inline uint lf_udiv(uint a, uint d) {
@@ -16,6 +16,10 @@ inline uint lf_udiv(uint a, uint d) {
   if (q * d > a) --q;
   else if ((q + 1) * d <= a) ++q;
   return q;
+}
+// 64-bit unsigned division by a 32-bit runtime divisor: 32-bit path through UINT_MAX, 64-bit division only past it
+inline ulong lf_udiv64(ulong a, uint d) {
+  return a <= 0xffffffffull ? (ulong)lf_udiv((uint)a, d) : a / (ulong)d;
 }
 inline float lf_sigmoid(float x) { return 1.f / (1.f + exp(-x)); }
 inline float lf_silu(float x) { return x / (1.f + exp(-x)); }
@@ -196,10 +200,12 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
   ulong row = (ulong)(tg.y * ng.x + tg.x) * sgs + sg;
   if (row >= a.rows) return;
   const int C4 = a.C / 4;
-  const bool aligned = (a.ldx & 3) == 0;
-  const bool outAligned = (a.ldy & 3) == 0;
+  const bool aligned = (a.ldx & 3) == 0 && (a.x ? (((ulong)a.x & 15) == 0) : (((ulong)a.xh & 7) == 0));
+  const bool outAligned = (a.ldy & 3) == 0 && (!a.y || (((ulong)a.y & 15) == 0)) && (!a.yh || (((ulong)a.yh & 7) == 0)) && (!a.yh2 || (((ulong)a.yh2 & 7) == 0));
+  const bool paramAligned = (!a.scale || (((ulong)a.scale & 15) == 0)) && (!a.offset || (((ulong)a.offset & 15) == 0)) &&
+                            (!a.scale2 || (((ulong)a.scale2 & 15) == 0)) && (!a.offset2 || (((ulong)a.offset2 & 15) == 0));
   const bool full = C4 == MAXV * 32;
-  if (full && aligned && outAligned && ((a.yh && !a.y) || (a.y && !a.yh && !a.yh2 && a.x))) {
+  if (full && aligned && outAligned && paramAligned && ((a.yh && !a.y) || (a.y && !a.yh && !a.yh2 && a.x))) {
     constexpr float invC = 1.f / (float)(MAXV * 128);
     device const float4* sc4 = (device const float4*)a.scale;
     device const float4* of4 = (device const float4*)a.offset;
@@ -328,7 +334,9 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
     if (full || c < C4) {
       if (a.x) r[k] = aligned ? ((device const float4*)(a.x + row * a.ldx))[c]
                               : float4(a.x[row * a.ldx + 4 * c], a.x[row * a.ldx + 4 * c + 1], a.x[row * a.ldx + 4 * c + 2], a.x[row * a.ldx + 4 * c + 3]);
-      else r[k] = float4(((device const half4*)(a.xh + row * a.ldx))[c]);
+      else r[k] = aligned ? float4(((device const half4*)(a.xh + row * a.ldx))[c])
+                          : float4((float)a.xh[row * a.ldx + 4 * c], (float)a.xh[row * a.ldx + 4 * c + 1],
+                                   (float)a.xh[row * a.ldx + 4 * c + 2], (float)a.xh[row * a.ldx + 4 * c + 3]);
       s += r[k].x + r[k].y + r[k].z + r[k].w;
     }
   }
@@ -343,8 +351,10 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
     if (!full && c >= C4) continue;
     float4 n0 = (r[k] - mean) * inv;
     float4 n = n0;
-    if (a.scale) n *= ((device const float4*)a.scale)[c];
-    if (a.offset) n += ((device const float4*)a.offset)[c];
+    if (a.scale) n *= paramAligned ? ((device const float4*)a.scale)[c]
+                                   : float4(a.scale[4 * c], a.scale[4 * c + 1], a.scale[4 * c + 2], a.scale[4 * c + 3]);
+    if (a.offset) n += paramAligned ? ((device const float4*)a.offset)[c]
+                                    : float4(a.offset[4 * c], a.offset[4 * c + 1], a.offset[4 * c + 2], a.offset[4 * c + 3]);
     if (a.yh) {
       if (outAligned) ((device half4*)(a.yh + row * a.ldy))[c] = half4(n);
       else for (int e = 0; e < 4; ++e) a.yh[row * a.ldy + 4 * c + e] = (half)n[e];
@@ -355,8 +365,10 @@ kernel void lf_layernorm4(constant LayerNormArgs& a [[buffer(0)]], uint3 tg [[th
     }
     if (a.yh2) {
       float4 n2 = n0;
-      if (a.scale2) n2 *= ((device const float4*)a.scale2)[c];
-      if (a.offset2) n2 += ((device const float4*)a.offset2)[c];
+      if (a.scale2) n2 *= paramAligned ? ((device const float4*)a.scale2)[c]
+                                       : float4(a.scale2[4 * c], a.scale2[4 * c + 1], a.scale2[4 * c + 2], a.scale2[4 * c + 3]);
+      if (a.offset2) n2 += paramAligned ? ((device const float4*)a.offset2)[c]
+                                        : float4(a.offset2[4 * c], a.offset2[4 * c + 1], a.offset2[4 * c + 2], a.offset2[4 * c + 3]);
       if (outAligned) ((device half4*)(a.yh2 + row * a.ldy))[c] = half4(n2);
       else for (int e = 0; e < 4; ++e) a.yh2[row * a.ldy + 4 * c + e] = (half)n2[e];
     }

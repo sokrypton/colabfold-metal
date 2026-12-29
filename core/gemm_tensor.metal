@@ -556,11 +556,12 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
       if constexpr (TM == 32 && TN == 64) {
         const int col0 = i0 + c.get_multidimensional_index((uint16_t)0)[0];
         const bool fullM = i0 + TN <= g.m;
+        const int jLim = min(g.n, (int)g.tgPairs);
         _Pragma("clang loop unroll(full)")
         for (int r_idx = 0; r_idx < 2; ++r_idx) {
           const uint16_t er = (uint16_t)(r_idx * 4);
           const int j = j0 + c.get_multidimensional_index(er)[1];
-          if (j >= g.tgPairs) continue;
+          if (j >= jLim) continue;
           const uint r = (uint)j < (uint)g.tgN ? (uint)j : (uint)j - lf_udiv((uint)j, (uint)g.tgN) * (uint)g.tgN;
           const float rm = g.aux2 ? ((device const float*)g.aux2)[r] : 1.f;
           device const float* gp0 = (device const float*)g.aux + (ulong)r * g.ldaux;
@@ -1416,8 +1417,16 @@ kernel void lf_gemm_tensor(constant GemmArgs& g [[buffer(0)]], uint3 grp [[threa
         float4 va = g.alpha * float4(*(threadgroup const vec<TACC, 4>*)(tile + jl * TN + il));
         float4 vb = g.alpha * float4(*(threadgroup const vec<TACC, 4>*)(tile + jl * TN + il + 8));
         if (g.epilogue & 4) {
-          va += *(device const float4*)((device const float*)g.bias + i);
-          vb += *(device const float4*)((device const float*)g.bias + i + 8);
+          device const float* bp = (device const float*)g.bias;
+          if (i + 12 <= g.m && ((ulong)bp & 15) == 0) {
+            va += *(device const float4*)(bp + i);
+            vb += *(device const float4*)(bp + i + 8);
+          } else {
+            for (int k = 0; k < 4; ++k) {
+              if (i + k < g.m) va[k] += bp[i + k];
+              if (i + 8 + k < g.m) vb[k] += bp[i + 8 + k];
+            }
+          }
         }
         float4 res = fast::divide(va, 1.f + fast::exp(-va)) * vb;
         if (i + 12 <= g.m && (g.ldd & 3) == 0 && ((ulong)D & 7) == 0) {
