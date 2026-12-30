@@ -2,6 +2,8 @@
 
     python3 bench/gate.py [--write] [--bench=<another build's cf-bench>]
 
+An alternate --bench should print just one result per requested arm on stdout. Send diagnostics to stderr.
+
 The answer gates (metal/<port>/gate.py) cannot see a kernel getting slower - the answers never move. 5646656b made
 every lf_gemm 15x slower on the M2 and 0de9becb's extended instance 1.7x, and both passed every gate on the M5, whose
 dynamic registers never felt them (docs/M2-TO-M5.md). This gate is the bench those were bisected with, at the shapes
@@ -17,6 +19,7 @@ Baselines: bench/bench-baseline.<chip>-<GPU cores>c.json - speed differs between
 the answer gates a chip without its own file is not held to anyone's: it prints NEW, and --write records it.
 """
 import json
+import math
 import os
 import re
 import subprocess
@@ -31,6 +34,8 @@ BENCH = os.path.join(REPO, "cf-bench")
 LIMIT = 1.3
 # (out, rows, in, arms): the M2's regression shape (whole 64-row tiles), the same with partial tiles, and a small one
 SHAPES = [(1024, 66816, 256, "plain,ext"), (1024, 66850, 256, "plain"), (1024, 1024, 256, "plain,ext")]
+# cf-bench prints the rate after each timing. Also accept a bare millisecond result from --bench.
+RESULT = re.compile(r"(\w+)\s+(?:(\d+(?:\.\d+)?) ms(?:\s+\d+(?:\.\d+)? TFLOP/s)?|not taken here)", re.ASCII)
 
 
 def gpu_cores():
@@ -39,16 +44,34 @@ def gpu_cores():
     return m.group(1) if m else "unknown"
 
 
-def times(bench, shape):
+def times(bench, shape, base):
     out, rows, k, arms = shape
+    label = f"{out}x{rows}x{k}"
+    requested = set(arms.split(","))
     best = {}
-    for _ in range(3):
+    for run in range(1, 4):
         p = subprocess.run([bench, str(out), str(rows), str(k), arms, "hhh", "7"], capture_output=True, text=True)
         if p.returncode:
             sys.exit(f"cf-bench {out} {rows} {k} {arms} failed:\n{p.stderr}")
-        for arm, ms in re.findall(r"^\s+(\w+)\s+([\d.]+) ms", p.stdout, re.M):
-            best[arm] = min(best.get(arm, float("inf")), float(ms))
-    return {f"{out}x{rows}x{k} {arm}": ms for arm, ms in best.items()}
+        # Check every nonempty line. Extracting just the valid times can hide a second, malformed reply.
+        results = [RESULT.fullmatch(line.strip()) for line in p.stdout.splitlines() if line.strip()]
+        if len(results) != len(requested) or not all(results) or {r[1] for r in results} != requested:
+            sys.exit(f"cf-bench {label} run {run} expected one result per arm ({arms})\n{p.stdout}")
+        sample = {}
+        for result in results:
+            arm, value = result.groups()
+            key = f"{label} {arm}"
+            if arm == "ext" and not value and key not in base:  # M1/M2 explicitly skip ext
+                continue
+            ms = float(value or 0)
+            if not math.isfinite(ms) or ms <= 0:
+                sys.exit(f"cf-bench {key} run {run} has no valid timing\n{p.stdout}")
+            sample[key] = ms
+        if run > 1 and sample.keys() != best.keys():
+            sys.exit(f"cf-bench {label} changed which arms ran on run {run}")
+        for key, ms in sample.items():
+            best[key] = min(best.get(key, ms), ms)
+    return best
 
 
 def main():
@@ -61,16 +84,20 @@ def main():
     base = json.load(open(path)) if os.path.exists(path) else {}
     measured, failures = {}, 0
     for shape in SHAPES:
-        for key, ms in times(bench, shape).items():
-            measured[key] = ms
-            if key not in base:
-                verdict = "NEW (no baseline)"
-            elif ms > LIMIT * base[key]:
-                verdict = f"FAIL: {ms / base[key]:.2f}x its baseline {base[key]:.3f} ms"
-                failures += 1
-            else:
-                verdict = f"ok ({ms / base[key]:.2f}x)"
-            print(f"{key:28s} {ms:9.3f} ms  {verdict}", flush=True)
+        measured.update(times(bench, shape, base))
+    # Both ext shapes use the same aligned output width. gemmMulH must take both or skip both.
+    requested_ext = sum("ext" in arms.split(",") for _, _, _, arms in SHAPES)
+    if sum(key.endswith(" ext") for key in measured) not in (0, requested_ext):
+        sys.exit("cf-bench took ext on only some of the requested shapes")
+    for key, ms in measured.items():
+        if key not in base:
+            verdict = "NEW (no baseline)"
+        elif ms > LIMIT * base[key]:
+            verdict = f"FAIL: {ms / base[key]:.2f}x its baseline {base[key]:.3f} ms"
+            failures += 1
+        else:
+            verdict = f"ok ({ms / base[key]:.2f}x)"
+        print(f"{key:28s} {ms:9.3f} ms  {verdict}", flush=True)
     if write:
         json.dump(dict(sorted(measured.items())), open(path, "w"), indent=1)
         print(f"wrote {path}")
