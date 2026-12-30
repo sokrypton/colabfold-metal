@@ -24,6 +24,39 @@ void writePdb(const std::string& templatePath, const std::string& out, const std
   fclose(f);
 }
 
+// Full chain and component identities for mmCIF; PDB keeps its template layout (cuda/ef2 sampler.cuh).
+void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
+                    const std::vector<float>& bfactor, int tokens) {
+  if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x, &bfactor); return; }
+  std::ifstream in(dir + "/pdb.template");
+  if (!in) die("no %s/pdb.template (the featuriser writes it)", dir.c_str());
+  std::vector<float> slots;
+  auto atoms = pdbAtoms(in, &slots);
+  const size_t nAtoms = x.size() / 3;
+  const int* a2t = M.hostI("atom_to_token");
+  const int* asym = M.hostI("asym_id");
+  const int* molecule = M.hostI("mol_type");
+  const int first = tokens > 0 ? *std::min_element(asym, asym + tokens) : 0;
+  std::ifstream cf(dir + "/components.txt");
+  std::map<int, std::string> components;
+  for (int from, count; cf >> from >> count;) {
+    std::string code; cf >> code;
+    for (int k = 0; k < count; ++k) components[from + k] = code;
+  }
+  for (size_t i = 0; i < atoms.size(); ++i) {
+    auto& a = atoms[i];
+    a.slot = (size_t)std::lround(slots[i * 3]) * 1000 + (size_t)std::lround(slots[i * 3 + 1]);
+    if (a.slot >= nAtoms) die("ef2: atom slot %zu out of range (%zu)", a.slot, nAtoms);
+    const int token = a2t[a.slot];
+    if (token < 0 || token >= tokens) die("ef2: token %d out of range (%d)", token, tokens);
+    a.chain = chainLabel(asym[token] - first + 1);
+    a.molecule = molecule[token] + 1;
+    if (components.count(token)) a.comp = components.at(token);
+  }
+  try { writeCif(out, x, bfactor.data(), atoms, pdbLinks(dir + "/pdb.template")); }
+  catch (const std::exception& e) { die("%s", e.what()); }
+}
+
 // a square matrix as the confidence files write it: rows "[a, b, ...]" joined by ",\n  ", two decimals
 static void appendMatrix2(std::string& j, const float* m, int L) {
   j.reserve(j.size() + (size_t)L * L * 7 + 16);
