@@ -53,15 +53,20 @@ void templateEmbedding(float* pair, const float* pairMask, int L) {
   releaseScratch({"tmpl."});
 }
 
-void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T) {
+// What the monomer's template pair stack makes of the templates reads the templates, the pair mask and the weights,
+// never the query pair (the multimer's reads the query pair, so it has no such form): the same representations every
+// pass. `keep` leaves them in `tmplheld.*` (outside shareScratch), and `held` says pass 0 of this fold already built
+// them, so only the attention against this pass's pair runs.
+void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T, bool keep, bool held) {
   const std::string TE = "evoformer/template_embedding/", S = TE + "single_template_embedding/";
   const std::string PS = S + "template_pair_stack/__layer_stack_no_state/";
   const int C = 64, Cz = 128;
   size_t pairs = (size_t)L * L;
   if (T > 8) die("at most 8 templates");
-  float* reps = scratch<float>("mtmpl.reps", (size_t)T * pairs * C);
+  const bool one = LF_AF2_TMPL_ONCE && T == 1;      // (one template: its attention weight is 1, and its values are all that is read)
+  float* reps = (one && held) ? nullptr : scratch<float>(keep && !one ? "tmplheld.reps" : "mtmpl.reps", (size_t)T * pairs * C);
   int nb = (int)dimW(PS + "pair_transition/transition1/weights", 0);
-  for (int k = 0; k < T; ++k) {
+  for (int k = 0; k < T && !held; ++k) {
     float* act = reps + (size_t)k * pairs * C;
     run("af2_template_pair_monomer", grid1d(pairs, 1), 64,
         TmplPairMonoArgs{Ii("t/aatype") + (size_t)k * L, In("t/positions") + (size_t)k * L * 37 * 3, In("t/mask") + (size_t)k * L * 37,
@@ -83,6 +88,16 @@ void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T) 
   }
   const std::string A = TE + "attention/";
   int Hh = (int)dimW(A + "query_w", 1), D = (int)dimW(A + "query_w", 2), W = Hh * D;
+  if (one) {
+    float* vv = scratch<float>(keep ? "tmplheld.v" : "mtmpl.v", pairs * W);
+    if (!held) {
+      Gemm g{}; g.X = reps; g.W = PH(A + "value_w"); g.tw = F16; g.half = true; g.Y = vv; g.rows = pairs; g.in = C; g.out = W; gemm(g);
+    }
+    { Gemm g{}; g.X = vv; g.W = PH(A + "output_w"); g.tw = F16; g.half = true; g.Y = pair; g.beta = 1.f; g.bias = P(A + "output_b");
+      g.rows = pairs; g.in = W; g.out = Cz; g.label = "template output"; gemm(g); }
+    releaseScratch({"mtmpl."});
+    return;
+  }
   float* q = scratch<float>("mtmpl.q", pairs * W);
   float* kk = scratch<float>("mtmpl.k", (size_t)T * pairs * W); float* vv = scratch<float>("mtmpl.v", (size_t)T * pairs * W);
   { Gemm g{}; g.X = pair; g.W = PH(A + "query_w"); g.tw = F16; g.half = true; g.Y = q; g.rows = pairs; g.in = Cz; g.out = W;
