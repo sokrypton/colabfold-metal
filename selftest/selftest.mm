@@ -685,19 +685,21 @@ int main() {
   }
 
   printf("attention\n");
-  for (auto cfg : std::vector<std::tuple<int, int, int, int, bool, bool, bool>>{
-         {3, 37, 4, 32, true, false, false}, {2, 70, 8, 8, false, true, false}, {2, 130, 2, 16, true, true, false},
-         {3, 37, 4, 32, true, true, true}, {1, 261, 16, 48, true, false, false}, {2, 64, 4, 64, false, false, false},
-         {2, 100, 4, 32, true, true, true}}) {
+  for (auto cfg : std::vector<std::tuple<int, int, int, int, bool, bool, bool, bool>>{
+         {3, 37, 4, 32, true, false, false, true}, {2, 70, 8, 8, false, true, false, true}, {2, 130, 2, 16, true, true, false, true},
+         {3, 37, 4, 32, true, true, true, true}, {1, 261, 16, 48, true, false, false, true},
+         {1, 180, 16, 48, true, false, false, true}, {2, 180, 4, 48, true, false, false, false},
+         {2, 70, 4, 48, true, false, false, false}, {2, 64, 4, 64, false, false, false, true},
+         {2, 100, 4, 32, true, true, true, true}}) {
     int B = std::get<0>(cfg), n = std::get<1>(cfg), H = std::get<2>(cfg), D = std::get<3>(cfg);
-    bool withBias = std::get<4>(cfg), withMask = std::get<5>(cfg), strided = std::get<6>(cfg);
+    bool withBias = std::get<4>(cfg), withMask = std::get<5>(cfg), strided = std::get<6>(cfg), withQBias = std::get<7>(cfg);
     int W = H * D;
     // qkvg [B][n][4W] dense, or strided: [n][B][4W] (an attention across the leading axis)
     auto qkvg = randv((size_t)B * n * 4 * W, 0.7f);
     auto bias = randv((size_t)H * n * n, 2.f);
     std::vector<float> mask((size_t)B * n, 1.f);
     if (withMask) for (size_t i = 0; i < mask.size(); ++i) mask[i] = (i * 7 + 3) % 5 ? 1.f : 0.f;
-    std::vector<float> qb = randv(W, 0.3f);
+    std::vector<float> qb = withQBias ? randv(W, 0.3f) : std::vector<float>(W, 0.f);
     float scale = 1.f / sqrtf((float)D);
     auto at = [&](int b, int p, int role, int c) -> float {
       size_t row = strided ? (size_t)p * B + b : (size_t)b * n + p;
@@ -723,7 +725,7 @@ int main() {
     std::vector<half> bh((size_t)H * n * n);
     for (size_t i = 0; i < bh.size(); ++i) bh[i] = (half)(bias[i] * 1.4426950408889634f);
     half* dq = uploadNew(toH(qkvg).data(), qkvg.size()); half* db = uploadNew(bh.data(), bh.size());
-    float* dm = uploadNew(mask.data(), mask.size()); float* dqb = uploadNew(qb.data(), qb.size());
+    float* dm = uploadNew(mask.data(), mask.size()); float* dqb = withQBias ? uploadNew(qb.data(), qb.size()) : nullptr;
     half* dout = allocT<half>((size_t)B * n * W);
     Attention A{}; A.qkvg = dq; A.out = dout; A.n = n; A.heads = H; A.D = D; A.rows = B; A.scale = scale; A.qBias = dqb;
     if (withBias) { A.bias = db; A.biasStride = n; }
@@ -731,7 +733,7 @@ int main() {
     if (strided) { A.rowStride = 4 * W; A.posStride = (int64_t)B * 4 * W; A.outRowStride = W; A.outPosStride = (int64_t)B * W; }
     attention(A);
     auto h = download(dout, (size_t)B * n * W);
-    char l[96]; snprintf(l, sizeof l, "B %d n %d H %d D %d%s%s%s", B, n, H, D, withBias ? " bias" : "", withMask ? " mask" : "", strided ? " strided" : "");
+    char l[96]; snprintf(l, sizeof l, "B %d n %d H %d D %d%s%s%s%s", B, n, H, D, withBias ? " bias" : "", withMask ? " mask" : "", strided ? " strided" : "", withQBias ? "" : " noQBias");
     report(l, relRms(ref, std::vector<float>(h.begin(), h.end())), 5e-3);
     if (withBias && !withMask) {
       int bs = (n + 63) / 64 * 64;
@@ -740,12 +742,14 @@ int main() {
         bhp[((size_t)h0 * n + q) * bs + k] = bh[((size_t)h0 * n + q) * n + k];
       half* dbp = uploadNew(bhp.data(), bhp.size());
       Attention AN = A; AN.bias = dbp; AN.biasStride = bs; AN.biasPadInf = true;
+      fill(dout, 0, (size_t)B * n * W * sizeof(half));
       attention(AN);
       auto hn = download(dout, (size_t)B * n * W);
-      snprintf(l, sizeof l, "B %d n %d H %d D %d biasPadInf (qBias)", B, n, H, D);
+      snprintf(l, sizeof l, "B %d n %d H %d D %d biasPadInf%s", B, n, H, D, withQBias ? " (qBias)" : "");
       report(l, relRms(ref, std::vector<float>(hn.begin(), hn.end())), 5e-3);
       release(dbp);
     }
+    release(dq); release(db); release(dm); if (dqb) release(dqb); release(dout);
   }
 
   printf("LayerNorm\n");

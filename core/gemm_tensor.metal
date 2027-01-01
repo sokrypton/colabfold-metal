@@ -1634,16 +1634,19 @@ kernel void lf_gemm_tensor_dual(constant GemmArgs& g [[buffer(0)]], uint3 grp [[
 
 // ---------------------------------------------------------------- the online softmax in registers (v3)
 // A simdgroup's queries on their own (reduce_rows wants a single simdgroup's scope), Q, K and V read straight from the
-// qkvg buffer through device tensors, and nothing in threadgroup memory: the bias tile loaded straight into a half destination tensor of
+// qkvg buffer through device tensors, and nothing in threadgroup memory for power-of-two head widths: the bias tile loaded straight into a half destination tensor of
 // the logits' layout, the row maximum and sum (and the rescale) kept in the logits' row-reduction tensors and mapped
 // onto the logits' and the output's elements by their iterators, and P handed to the second product as a cooperative
 // left input. (Compatibilities probed on the M5: the half logits as P.V's left input; logits -> rows; output -> the
-// logits' rows.) A q bias stages the simdgroup's Q + bias once, in half, in threadgroup memory (QBIAS instances).
+// logits' rows.) Power-of-two head widths hold Q (+ qBias) once in a cooperative left-input tensor; non-power-of-two
+// head widths (D = 48) stage Q (+ qBias) once per simdgroup in threadgroup memory instead, working around zero Q K^T
+// output observed on M5 Max / macOS 27.0.1 with a cooperative left operand at K = 48 (both 16x32 and 16x64 tiles),
+// where threadgroup and device left operands match a double-accumulated CPU reference to ~7e-8.
 // NT: the bias is present and padded with -inf past n to a whole key tile (AttnArgs pad bit 1, the host's promise),
 // and no mask: the key tile's logits are S qs + B with no per-element branch - the tail's padding keys come out -inf
 // from the bias alone. The branch (tail || mask) in the element loop cost the tile 12% even where it never fires
-template <int D, int QS, int KT, class MQ, bool NT = false, bool QBIAS = false>
-METAL_FUNC void lf_attn3_body(constant AttnArgs& a, MQ mQ, int b, int h, int qa, device const half* base) {
+template <int D, int QS, int KT, class LQ, bool NT = false>
+METAL_FUNC void lf_attn3_body(constant AttnArgs& a, thread LQ& lQ, int b, int h, int qa, device const half* base) {
   using namespace mpp::tensor_ops;
   const int n = a.n, W = a.heads * D;
   const float qs = a.scale * M_LOG2E_F;
@@ -1658,13 +1661,13 @@ METAL_FUNC void lf_attn3_body(constant AttnArgs& a, MQ mQ, int b, int h, int qa,
   matmul2d<dS, execution_simdgroup> opS;
   matmul2d<dO, execution_simdgroup> opO;
   auto mK0 = tK.slice(0, 0); auto mV0 = tV.slice(0, 0);
-  auto S = opS.template get_destination_cooperative_tensor<MQ, decltype(mK0), float>();
-  auto Sh = opS.template get_destination_cooperative_tensor<MQ, decltype(mK0), half>();
-  auto Bh = opS.template get_destination_cooperative_tensor<MQ, decltype(mK0), half>();
-  auto M = opS.template get_row_reduction_destination_cooperative_tensor<MQ, decltype(mK0), float>();
-  auto L = opS.template get_row_reduction_destination_cooperative_tensor<MQ, decltype(mK0), float>();
-  auto C = opS.template get_row_reduction_destination_cooperative_tensor<MQ, decltype(mK0), float>();
-  auto R = opS.template get_row_reduction_destination_cooperative_tensor<MQ, decltype(mK0), float>();
+  auto S = opS.template get_destination_cooperative_tensor<LQ, decltype(mK0), float>();
+  auto Sh = opS.template get_destination_cooperative_tensor<LQ, decltype(mK0), half>();
+  auto Bh = opS.template get_destination_cooperative_tensor<LQ, decltype(mK0), half>();
+  auto M = opS.template get_row_reduction_destination_cooperative_tensor<LQ, decltype(mK0), float>();
+  auto L = opS.template get_row_reduction_destination_cooperative_tensor<LQ, decltype(mK0), float>();
+  auto C = opS.template get_row_reduction_destination_cooperative_tensor<LQ, decltype(mK0), float>();
+  auto R = opS.template get_row_reduction_destination_cooperative_tensor<LQ, decltype(mK0), float>();
   auto P0 = opO.template get_left_input_cooperative_tensor<half, half, float>(Sh);
   auto O = opO.template get_destination_cooperative_tensor<decltype(P0), decltype(mV0), float>();
   _Pragma("clang loop unroll(full)")
@@ -1672,18 +1675,9 @@ METAL_FUNC void lf_attn3_body(constant AttnArgs& a, MQ mQ, int b, int h, int qa,
   _Pragma("clang loop unroll(full)")
   for (uint16_t e = 0; e < M.get_capacity(); ++e) if (M.is_valid_element(e)) { M[e] = -1e30f; L[e] = 0.f; }
   const long bq = (long)(a.r0 + b);
-  // the simdgroup's queries held as the first product's left input, loaded once rather than every key tile (1-2%)
-  auto Q = opS.template get_left_input_cooperative_tensor<half, half, float>();
-  Q.load(mQ);
-  if constexpr (QBIAS) {
-    device const float* qb = a.qBias + h * D;
-    _Pragma("clang loop unroll(full)")
-    for (uint16_t e = 0; e < Q.get_capacity(); ++e)
-      if (Q.is_valid_element(e)) Q[e] = (half)((float)Q[e] + qb[Q.get_multidimensional_index(e)[0]]);
-  }
   for (int k0 = 0; k0 < n; k0 += KT) {
     auto mK = tK.slice(0, k0); auto mV = tV.slice(0, k0);
-    opS.run(Q, mK, S);
+    opS.run(lQ, mK, S);
     if constexpr (NT) {
       auto mb = tB.slice(k0, qa); Bh.load(mb);
       _Pragma("clang loop unroll(full)")
@@ -1752,12 +1746,55 @@ template <int D, int QS = 16, int KT = 64, bool QBIAS = false, bool NT = false>
 kernel void lf_attention_tensor3(constant AttnArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp::tensor_ops;
   const int b = tg.y, h = tg.z, n = a.n, qa = tg.x * 4 * QS + sg * QS;
   if (qa >= n) return;
   device const half* base = a.qkvg + (long)b * a.rowStride + h * D;
   typedef dextents<int32_t, 2> E2;
-  tensor<device half, E2, tensor_inline> tQ((device half*)base, E2(D, n), array<int32_t, 2>{1, (int32_t)a.posStride});
-  lf_attn3_body<D, QS, KT, decltype(tQ.slice(0, qa)), NT, QBIAS>(a, tQ.slice(0, qa), b, h, qa, base);
+  if constexpr ((D & (D - 1)) != 0) {
+    alignas(16) threadgroup half Qs[4 * QS * D];
+    threadgroup half* Qm = Qs + sg * QS * D;
+    if ((D % 4) == 0 && ((a.posStride | a.rowStride) & 3) == 0 && ((uint64_t)a.qkvg & 7) == 0 &&
+        (!QBIAS || ((uint64_t)a.qBias & 15) == 0)) {
+      constexpr int D4 = D / 4;
+      for (int e = lane; e < QS * D4; e += 32) {
+        const int qi = e / D4, d = (e - qi * D4) * 4, q = qa + qi;
+        half4 v = half4(0);
+        if (q < n) {
+          v = *(device const half4*)(base + (long)q * a.posStride + d);
+          if constexpr (QBIAS) v = half4(float4(v) + *(device const float4*)(a.qBias + h * D + d));
+        }
+        *(threadgroup half4*)(Qm + qi * D + d) = v;
+      }
+    } else {
+      for (int e = lane; e < QS * D; e += 32) {
+        const int qi = e / D, d = e - qi * D, q = qa + qi;
+        half v = 0.h;
+        if (q < n) {
+          v = base[(long)q * a.posStride + d];
+          if constexpr (QBIAS) v = (half)((float)v + a.qBias[h * D + d]);
+        }
+        Qm[qi * D + d] = v;
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup half, E2, tensor_inline> tQ(Qm, E2(D, QS), array<int32_t, 2>{1, D});
+    lf_attn3_body<D, QS, KT, decltype(tQ), NT>(a, tQ, b, h, qa, base);
+  } else {
+    tensor<device half, E2, tensor_inline> tQ((device half*)base, E2(D, n), array<int32_t, 2>{1, (int32_t)a.posStride});
+    constexpr auto dS = matmul2d_descriptor(QS, KT, D, false, true, false);
+    matmul2d<dS, execution_simdgroup> opS;
+    // the simdgroup's queries held as the first product's left input, loaded once rather than every key tile (1-2%)
+    auto Q = opS.template get_left_input_cooperative_tensor<half, half, float>();
+    Q.load(tQ.slice(0, qa));
+    if constexpr (QBIAS) {
+      device const float* qb = a.qBias + h * D;
+      _Pragma("clang loop unroll(full)")
+      for (uint16_t e = 0; e < Q.get_capacity(); ++e)
+        if (Q.is_valid_element(e)) Q[e] = (half)((float)Q[e] + qb[Q.get_multidimensional_index(e)[0]]);
+    }
+    lf_attn3_body<D, QS, KT, decltype(Q), NT>(a, Q, b, h, qa, base);
+  }
 }
 // (instantiated on first use: lf_attention_tensor3<D, QS, KT, QBIAS>, host name gemmt_attn3[q]_<D>_<QS>x<KT>)
 
